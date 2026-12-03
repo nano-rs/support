@@ -1,0 +1,59 @@
+{
+ "tool": "support",
+ "tool_version": "0.1.0",
+ "kind": "probes",
+ "collected_utc": "2026-12-01T15:00:05Z",
+ "host": "spool-data-1",
+ "since_seconds": 86400,
+ "redactions": 2,
+ "contains_event_data": false,
+ "storage_engine": "nanostore",
+ "probes": {
+  "storage-engine": {
+   "ok": true,
+   "rows": [
+    {
+     "engine": "nanostore",
+     "label": "nano/spool",
+     "evidence": "container:nano-ocsf-compactor"
+    }
+   ]
+  },
+  "nanostore-pg-segments": {
+   "ok": true,
+   "rows": [
+    {
+     "level": 0,
+     "segment_count": 820,
+     "total_rows": 4100000,
+     "total_bytes": 4294967296
+    },
+    {
+     "level": 1,
+     "segment_count": 140,
+     "total_rows": 1100000,
+     "total_bytes": 1073741824
+    },
+    {
+     "level": 2,
+     "segment_count": 20,
+     "total_rows": 200000,
+     "total_bytes": 268435456
+    }
+   ]
+  },
+  "disk-free": {
+   "ok": true,
+   "rows": [
+    {
+     "filesystem": "/dev/nvme1n1p1",
+     "size": 1073741824000,
+     "used": 579820584960,
+     "available": 493921239040,
+     "use_pct": 54,
+     "mounted_on": "/var/lib/nanostore-compactor"
+    }
+   ]
+  }
+ }
+}

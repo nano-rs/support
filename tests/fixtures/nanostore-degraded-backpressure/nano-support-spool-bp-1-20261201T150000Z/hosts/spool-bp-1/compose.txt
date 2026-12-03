@@ -1,0 +1,11 @@
+## compose ps
+NAME                              IMAGE                                         COMMAND                       SERVICE            CREATED      STATUS               PORTS
+nanosiem-nanostore-nano-ocsf-poc  ghcr.io/nano-rs/nano-ocsf:2.5.0-rc.1          "serve --role all"            nano-ocsf-poc      2 days ago   Up 2 days (unhealthy) 18080/tcp
+nanosiem-nanostore-search-1       ghcr.io/nano-rs/nano-search:2.5.0-rc.1        "nanosiem-search --role all"  nanosiem-search    2 days ago   Up 2 days (healthy)  3002/tcp
+nanosiem-nanostore-api-1          ghcr.io/nano-rs/nano-api:2.5.0-rc.1           "nanosiem-api"                nanosiem-api       2 days ago   Up 2 days (healthy)  3000/tcp
+nanosiem-nanostore-jobs-1         ghcr.io/nano-rs/nano-jobs:2.5.0-rc.1          "nanosiem-jobs"               nanosiem-jobs      2 days ago   Up 2 days (healthy)  3001/tcp
+nanosiem-nanostore-migrator-1     ghcr.io/nano-rs/nano-api:2.5.0-rc.1           "/usr/local/bin/clickhouse_migrator" nanosiem-migrator 2 days ago Exited (0) 2 days ago
+nanosiem-nanostore-connector-1    ghcr.io/nano-rs/nano-connector-runner:2.5.0-rc.1 "connector-runner"         connector-runner   2 days ago   Up 2 days (healthy)  
+nanosiem-nanostore-postgres-1     postgres:17                                   "docker-entrypoint.sh"        postgres           2 days ago   Up 2 days (healthy)  5432/tcp
+nanosiem-nanostore-redis-1        redis:7.4-alpine                              "redis-server"                redis              2 days ago   Up 2 days (healthy)  6379/tcp
+nanosiem-nanostore-lb-1           nginx:alpine                                  "nginx -g daemon off;"        lb                 2 days ago   Up 2 days            0.0.0.0:8080->80/tcp, 0.0.0.0:18080->18080/tcp

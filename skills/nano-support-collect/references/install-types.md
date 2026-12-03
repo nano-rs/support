@@ -4,7 +4,7 @@ All commands assume the `support` CLI from this skill's `scripts/support`.
 Every command prints a plan, asks before collecting, and asks again before it
 writes the final file.
 
-## Docker Compose, single node
+## Docker Compose, single node (nano/spool or ClickHouse)
 
 On the host, as the user that owns the install (the one that ran
 `install.sh`, usually not root):
@@ -15,6 +15,11 @@ python3 ~/support collect --install-dir ~/nano --since 24h --out-dir ~/support-o
 
 - Docker must work for that user without `sudo` (`docker ps` works).
 - The install directory holds `.env` and `scripts/nano-support-bundle`.
+- `support collect` detects `nano/spool` installs automatically (via
+  `NANO_STORAGE_ENGINE=nanostore|spool`, `docker-compose.nanostore*.yml`, or
+  `nano-ocsf-poc` / `nano-ocsf-ingest-*` / `nano-ocsf-compactor` containers),
+  probes `nano/spool` health/readyz/stats/metrics and search health, and skips
+  ClickHouse and Vector probes so no false errors are recorded.
 
 From a workstation, with key-based ssh to the host:
 

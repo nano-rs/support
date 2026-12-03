@@ -8,10 +8,11 @@
 -- compare or do math. Every query is read-only.
 
 -- name: overview
--- what: Version, edition, install type, collection window, hosts reached, notes.
+-- what: Version, edition, storage engine, install type, collection window, hosts reached, notes.
 SELECT bundle, key, value FROM facts
 WHERE key IN ('manifest.version', 'manifest.edition', 'manifest.mode', 'manifest.created_utc',
               'manifest.since_seconds', 'manifest.install_id', 'manifest.redactions', 'probes.collected_utc',
+              'storage.engine', 'storage.engine_label', 'storage.engine_evidence',
               'host.reached', 'host.error', 'manifest.note', 'host.note', 'manifest.namespace', 'manifest.release')
 ORDER BY bundle, key;
 
@@ -128,7 +129,7 @@ SELECT 'api', toString(value.service), concat(toString(value.ok), ' ', toString(
 FROM probes WHERE name = 'health' AND toString(value.url) LIKE '%8686%';
 
 -- name: ingest-drops
--- what: Signs that events are refused, dropped or not delivered: Vector state, errors and discard counters.
+-- what: Signs that events are refused, paused or not delivered (both Vector/ClickHouse and nano/spool).
 SELECT 'vector metric' AS evidence, toString(value.metric) AS what,
        concat(toString(value.labels.component_id), ' ', toString(value.labels.error_type), ' = ',
               toString(value.value)) AS detail
@@ -136,12 +137,26 @@ FROM probes
 WHERE (name LIKE 'vector%metrics%' OR name = 'vector-metrics' OR name LIKE 'vector/%')
   AND toString(value.metric) REGEXP '(discarded|errors_total|buffer_discarded)' AND toFloat64OrZero(toString(value.value)) > 0
 UNION ALL
+SELECT 'nano/spool', name,
+       concat('ready=', toString(value.ready), ' paused=', toString(value.ingestion_paused),
+              ' backpressured=', toString(value.disk_backpressured),
+              ' emergency=', toString(value.disk_emergency_paused),
+              ' wal_cap=', toString(value.wal_cap_exceeded),
+              ' pressure=', toString(value.pressure))
+FROM probes
+WHERE (name LIKE 'nanostore:%' OR name LIKE 'nanostore-%')
+  AND (toString(value.ingestion_paused) = 'true' OR toString(value.disk_backpressured) = 'true'
+       OR toString(value.disk_emergency_paused) = 'true' OR toString(value.wal_cap_exceeded) = 'true'
+       OR toString(value.ready) = 'false'
+       OR (toString(value.pressure) != '' AND lower(toString(value.pressure)) != 'normal'))
+UNION ALL
 SELECT 'log', service, concat(toString(min(ts)), ' x', toString(count()), '  ', substring(any(message), 1, 260))
 FROM logs
 WHERE message ILIKE '%Events dropped%' OR message ILIKE '%discarded%' OR message ILIKE '%not starting Vector%'
    OR message ILIKE '%ingest token%' OR message ILIKE '%Connection refused%' OR message ILIKE '%backpressure%'
    OR message ILIKE '%buffer%full%' OR message ILIKE '%Healthcheck failed%' OR message ILIKE '%refused events%'
-   OR message ILIKE '%ingest gate%'
+   OR message ILIKE '%ingest gate%' OR message ILIKE '%wal_cap_exceeded%' OR message ILIKE '%WAL cap exceeded%'
+   OR message ILIKE '%disk_emergency_paused%' OR message ILIKE '%emergency disk watermark%'
 GROUP BY service, replaceRegexpAll(message, '[0-9]+', '#')
 UNION ALL
 SELECT 'http status', service, concat(toString(fields.status), ' x', toString(count()))
@@ -192,13 +207,22 @@ SELECT name, toString(value.database), toString(value.table), concat('merge ', t
 FROM probes WHERE (name LIKE 'clickhouse%merges' OR name LIKE 'ch-merges%') AND text = '';
 
 -- name: disk
--- what: Free space everywhere it was measured: host filesystems, ClickHouse disks, data directories.
+-- what: Free space everywhere it was measured: host filesystems, nano/spool watermarks, ClickHouse disks, data dirs.
 SELECT name AS source, toString(value.mounted_on) AS path, toString(value.use_pct) AS used_pct,
        formatReadableSize(toFloat64OrZero(toString(value.available))) AS free
 FROM probes WHERE name = 'disk-free' AND toString(value.mounted_on) NOT LIKE '/proc%'
 UNION ALL
 SELECT name, toString(value.path), toString(value.used_pct), toString(value.free)
 FROM probes WHERE name LIKE 'clickhouse%:disks'
+UNION ALL
+SELECT name, coalesce(nullIf(toString(value.container), ''), host),
+       toString(value.disk_used_pct),
+       concat('backpressured=', toString(value.disk_backpressured),
+              ' emergency=', toString(value.disk_emergency_paused),
+              ' wal_cap=', toString(value.wal_cap_exceeded))
+FROM probes WHERE (name LIKE 'nanostore:%' OR name LIKE 'nanostore-%')
+  AND (toString(value.disk_used_pct) != '' OR toString(value.disk_backpressured) != ''
+       OR toString(value.wal_cap_exceeded) != '')
 UNION ALL
 SELECT name, toString(value.path), '', toString(value.free)
 FROM probes WHERE name LIKE 'disk:data directories%'
@@ -214,10 +238,11 @@ SELECT 'log', service, concat(toString(ts), '  ', substring(message, 1, 300))
 FROM logs
 WHERE message ILIKE '%Refusing to start%' OR message ILIKE '%schema is behind%' OR message ILIKE '%migration lock%'
    OR message ILIKE '%migration failed%' OR message ILIKE '%schema migration failed%'
-   OR ((service = 'migrate' OR container ILIKE '%migrate%') AND level IN ('ERROR', 'FATAL', 'WARN'));
+   OR ((service = 'migrate' OR container ILIKE '%migrate%' OR container ILIKE '%migrator%')
+       AND level IN ('ERROR', 'FATAL', 'WARN'));
 
 -- name: license
--- what: Cached license state, grace period and the license checker's own log lines.
+-- what: Cached license state, grace period, sovereign witness errors and the license checker's log lines.
 SELECT 'state' AS evidence, toString(value.state) AS state, toString(value.valid) AS valid,
        toString(value.grace_ends_at) AS grace_ends_at, toString(value.locked_reason) AS locked_reason,
        toString(value.last_checked_at) AS last_checked
@@ -225,9 +250,10 @@ FROM probes WHERE name = 'pg-licensing-state'
 UNION ALL
 SELECT 'log', level, toString(ts), '', substring(message, 1, 300), target
 FROM logs WHERE target ILIKE '%license%' OR message ILIKE '%license%' OR message ILIKE '%LICENSE_REQUIRED%'
+             OR message ILIKE '%clock or state moved backwards%' OR message ILIKE '%license_witness%'
 UNION ALL
 SELECT 'config', key, value, '', '', '' FROM facts WHERE key IN ('env.NANO_LICENSE_MODE', 'release.NANO_LICENSE_MODE',
-       'env.LICENSE_URL', 'env.AIRGAP_MODE', 'env.NANO_DEPLOYMENT_ID');
+       'env.LICENSE_URL', 'env.AIRGAP_MODE', 'env.NANO_DEPLOYMENT_ID', 'env.NANO_LICENSE_WITNESS_DIR');
 
 -- name: auth-sso
 -- what: Sign-in failures: OIDC/SSO errors, group admission, rate limits, 401/403 answers.
@@ -271,3 +297,164 @@ ORDER BY source;
 -- name: config-keys
 -- what: Configuration key names and non-secret values from .env (secret values are already [REDACTED]).
 SELECT host, key, value FROM facts WHERE key LIKE 'env.%' ORDER BY key;
+
+-- name: nanostore-health
+-- what: nano/spool ingest (/health, /readyz) and search (/health, /ready) status, segments, pressure and parsers.
+SELECT bundle, host, source, name, toString(value.container) AS container,
+       toString(value.status) AS status, toString(value.ready) AS ready,
+       toString(value.ingestion_paused) AS paused,
+       toString(value.disk_backpressured) AS backpressured,
+       toString(value.disk_emergency_paused) AS emergency_paused,
+       toString(value.wal_cap_exceeded) AS wal_cap,
+       toString(value.pressure) AS search_pressure,
+       toString(value.segments) AS segments,
+       toString(value.total_rows) AS total_rows,
+       toString(value.generation) AS generation,
+       toString(value.parsers_loaded) AS parsers_loaded,
+       toString(value.hot_reload_gen) AS hot_reload_gen
+FROM probes
+WHERE name IN ('nanostore:health', 'nanostore:readyz', 'nanostore:search-health', 'nanostore:search-ready',
+               'nanostore-health', 'nanostore-readyz', 'nanostore-search-health')
+   OR name LIKE 'nanostore/%:health' OR name LIKE 'nanostore/%:readyz'
+   OR name LIKE 'nanostore:ingest%health%' OR name LIKE 'nanostore:search%health%'
+ORDER BY bundle, host, name, container;
+
+-- name: nanostore-backpressure
+-- what: nano/spool WAL cap, disk watermarks, backpressure, emergency pause and search pressure signals.
+SELECT 'probe' AS evidence, host, name AS what,
+       concat('ready=', toString(value.ready), ' paused=', toString(value.ingestion_paused),
+              ' backpressured=', toString(value.disk_backpressured),
+              ' emergency=', toString(value.disk_emergency_paused),
+              ' wal_cap=', toString(value.wal_cap_exceeded),
+              ' pressure=', toString(value.pressure),
+              ' wal_bytes=', toString(value.wal_bytes), '/', toString(value.wal_max_bytes),
+              ' disk_pct=', toString(value.disk_used_pct)) AS detail
+FROM probes
+WHERE (name LIKE 'nanostore:%' OR name LIKE 'nanostore-%' OR name LIKE 'nanostore/%')
+  AND (toString(value.disk_backpressured) = 'true' OR toString(value.disk_emergency_paused) = 'true'
+       OR toString(value.wal_cap_exceeded) = 'true' OR toString(value.ingestion_paused) = 'true'
+       OR (toString(value.pressure) != '' AND lower(toString(value.pressure)) != 'normal')
+       OR toFloat64OrZero(toString(value.disk_used_pct)) >= 80
+       OR (toFloat64OrZero(toString(value.wal_max_bytes)) > 0
+           AND toFloat64OrZero(toString(value.wal_bytes)) / toFloat64OrZero(toString(value.wal_max_bytes)) >= 0.85))
+UNION ALL
+SELECT 'metric', host, toString(value.metric), concat('value=', toString(value.value))
+FROM probes
+WHERE (name LIKE 'nanostore%metrics%' OR name LIKE 'nanostore-metrics%')
+  AND toString(value.metric) REGEXP '(wal_cap|backpressure|emergency_paused|ingestion_paused|wal_bytes|disk_used)'
+  AND toFloat64OrZero(toString(value.value)) > 0
+UNION ALL
+SELECT 'config', host, key, value
+FROM facts
+WHERE key IN ('env.NANO_OCSF_MAX_WAL_BYTES', 'env.NANO_OCSF_MAX_DATA_BYTES',
+              'env.NANO_OCSF_DISK_HIGH_WATER_PCT', 'env.NANO_OCSF_DISK_LOW_WATER_PCT',
+              'env.NANO_OCSF_DISK_EMERGENCY_PAUSE_PCT', 'env.NANO_OCSF_RETENTION_DAYS')
+UNION ALL
+SELECT 'log', host, service, concat(toString(min(ts)), ' x', toString(count()), '  ', substring(any(message), 1, 240))
+FROM logs
+WHERE message ILIKE '%backpressure%' OR message ILIKE '%wal_cap_exceeded%' OR message ILIKE '%WAL cap%'
+   OR message ILIKE '%emergency disk%' OR message ILIKE '%disk_emergency_paused%' OR message ILIKE '%ingestion_paused%'
+GROUP BY host, service, replaceRegexpAll(message, '[0-9]+', '#');
+
+-- name: nanostore-compactor
+-- what: nano/spool compactor, manifest, catalog segments and object store health.
+SELECT 'probe' AS evidence, host, name AS what, toString(value) AS detail
+FROM probes
+WHERE name IN ('nanostore:compactor', 'nanostore:manifest', 'nanostore:catalog', 'nanostore-pg-segments')
+   OR name LIKE 'nanostore%compactor%' OR name LIKE 'nanostore%manifest%' OR name LIKE 'nanostore%catalog%'
+UNION ALL
+SELECT 'container', host, toString(value.container),
+       concat(toString(value.state), ' ', toString(value.status), ' restarts=', toString(value.restarts),
+              ' health=', toString(value.health))
+FROM probes
+WHERE name = 'containers'
+  AND (toString(value.container) ILIKE '%compactor%' OR toString(value.container) ILIKE '%rustfs%')
+UNION ALL
+SELECT 'log', host, service, concat(toString(min(ts)), ' x', toString(count()), '  ', substring(any(message), 1, 260))
+FROM logs
+WHERE service IN ('nano-compactor', 'rustfs')
+   OR ((service IN ('nano-ingest', 'search'))
+       AND (message ILIKE '%manifest%' OR message ILIKE '%compaction%' OR message ILIKE '%advisory lock%'
+            OR message ILIKE '%object store%' OR message ILIKE '%PutObject%' OR message ILIKE '%GetObject%')
+       AND level IN ('ERROR', 'FATAL', 'WARN'))
+GROUP BY host, service, replaceRegexpAll(message, '[0-9]+', '#');
+
+-- name: nanostore-tier0-breaker
+-- what: nano/spool Tier-0 detection circuit breaker throttling state and suppressed signals.
+SELECT 'health' AS evidence, host, name AS what,
+       concat('active_throttled_rules=', toString(value.tier0_active_throttled_rules),
+              ' signals_suppressed_total=', toString(value.tier0_signals_suppressed_total),
+              ' max_signals_per_rule_per_min=', toString(value.tier0_max_signals_per_rule_per_min)) AS detail
+FROM probes
+WHERE (name LIKE 'nanostore:%' OR name LIKE 'nanostore-%')
+  AND (toString(value.tier0_active_throttled_rules) != '' OR toString(value.tier0_signals_suppressed_total) != '')
+UNION ALL
+SELECT 'metric', host, toString(value.metric), concat('value=', toString(value.value))
+FROM probes
+WHERE (name LIKE 'nanostore%metrics%' OR name LIKE 'nanostore-metrics%')
+  AND toString(value.metric) ILIKE '%tier0%'
+UNION ALL
+SELECT 'log', host, service, concat(toString(min(ts)), ' x', toString(count()), '  ', substring(any(message), 1, 260))
+FROM logs
+WHERE message ILIKE '%tier0_breaker%' OR message ILIKE '%circuit breaker%' OR message ILIKE '%Tier-0%'
+   OR message ILIKE '%throttled_rules%'
+GROUP BY host, service, replaceRegexpAll(message, '[0-9]+', '#');
+
+-- name: nanostore-agentlane
+-- what: Agent Lane status (allowlist_required, internal_cidrs_error, reconciled), config and errors.
+SELECT 'status' AS evidence, host, name AS what,
+       concat('reconciled=', toString(value.reconciled),
+              ' allowlist_required=', toString(value.allowlist_required),
+              ' internal_cidrs_error=', toString(value.internal_cidrs_error),
+              ' status=', toString(value.status)) AS detail
+FROM probes
+WHERE name LIKE '%agentlane%' OR name LIKE '%agent-lane%'
+   OR toString(value.allowlist_required) != '' OR toString(value.internal_cidrs_error) != ''
+   OR toString(value.reconciled) != ''
+UNION ALL
+SELECT 'config', host, key, value
+FROM facts
+WHERE key LIKE 'env.NANO_AGENTLANE%'
+UNION ALL
+SELECT 'container', host, toString(value.container),
+       concat(toString(value.state), ' ', toString(value.status), ' restarts=', toString(value.restarts))
+FROM probes
+WHERE name = 'containers' AND toString(value.container) ILIKE '%agentlane%'
+UNION ALL
+SELECT 'log', host, service, concat(toString(min(ts)), ' x', toString(count()), '  ', substring(any(message), 1, 260))
+FROM logs
+WHERE service = 'agentlane' OR target ILIKE '%agentlane%' OR message ILIKE '%agentlane%'
+   OR message ILIKE '%Agent Lane%' OR message ILIKE '%internal_cidrs%' OR message ILIKE '%allowlist_required%'
+GROUP BY host, service, replaceRegexpAll(message, '[0-9]+', '#');
+
+-- name: nanostore-etch-parsers
+-- what: nano/etch parser forge status, hot-reload generation and parser compilation or reload errors.
+SELECT 'status' AS evidence, host, name AS what,
+       concat('parsers_loaded=', toString(value.parsers_loaded),
+              ' hot_reload_gen=', toString(value.hot_reload_gen),
+              ' reload_errors=', toString(value.parser_reload_errors),
+              ' failed_parsers=', toString(value.failed_parsers)) AS detail
+FROM probes
+WHERE (name LIKE 'nanostore:%' OR name LIKE 'nanostore-%')
+  AND (toString(value.parsers_loaded) != '' OR toString(value.hot_reload_gen) != ''
+       OR toString(value.failed_parsers) != '' OR name ILIKE '%parser%' OR name ILIKE '%etch%' OR name ILIKE '%forge%')
+UNION ALL
+SELECT 'config', host, key, value
+FROM facts
+WHERE key IN ('env.NANO_PARSERS_DIR', 'env.NANO_PIPE_PREVIEW_ENABLED')
+UNION ALL
+SELECT 'log', host, service, concat(toString(min(ts)), ' x', toString(count()), '  ', substring(any(message), 1, 260))
+FROM logs
+WHERE message ILIKE '%ocsf-forge%' OR message ILIKE '%ocsf_forge%' OR message ILIKE '%nano/etch%'
+   OR message ILIKE '%hot_reload%' OR message ILIKE '%hot reload%' OR message ILIKE '%quarantined parser%'
+   OR message ILIKE '%failed to load parser%' OR message ILIKE '%parser compile%'
+GROUP BY host, service, replaceRegexpAll(message, '[0-9]+', '#');
+
+-- name: nanostore-metrics
+-- what: Key nano/spool Prometheus metrics from /metrics (WAL, disk, segments, compactor, Tier-0, parsers).
+SELECT bundle, host, source, name, toString(value.metric) AS metric,
+       toString(value.labels) AS labels, toFloat64OrNull(toString(value.value)) AS val
+FROM probes
+WHERE (name LIKE 'nanostore%metrics%' OR name LIKE 'nanostore-metrics%')
+  AND toString(value.metric) != ''
+ORDER BY metric, host LIMIT 100;

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""support: collect, load and query nano support bundles.
+"""support: collect, diagnose, load and query nano support bundles.
 
   support collect [--install-dir ~/nano | --ssh USER@HOST | --kubernetes] [--since 24h]
                   [--no-probes] [--out-dir DIR] [--yes]
+  support diagnose BUNDLE [BUNDLE...] [--json] [--fail-on {warning,critical}]
   support load BUNDLE [BUNDLE...] [--replace]
   support query "SQL" [--format PrettyCompact]     (or @file.sql, or - for stdin)
   support shell
@@ -13,11 +14,17 @@
 
 collect wraps nano's own support bundle tool (scripts/nano support-bundle) from
 YOUR install, so the version always matches your release and its redaction is
-the one nano ships. Optional live probes (health, migrations, Vector restarts
-and topology, ClickHouse parts, merges, mutations, errors and query_log totals
-with no query text, PostgreSQL pg_stat summaries, disk and memory) go through
-that same redaction. Nothing is written until you have seen a preview and said
-yes. Nothing is uploaded, ever: you decide where the file goes.
+the one nano ships. Optional live probes adapt automatically to the storage
+engine (nano/spool or ClickHouse): health endpoints, migrations, PostgreSQL
+pg_stat summaries, disk and memory, plus nano/spool ingest/search/catalog
+probes on nano/spool installs or Vector and ClickHouse probes on ClickHouse
+installs. All probe output goes through nano's redaction. Nothing is written
+until you have seen a preview and said yes. Nothing is uploaded, ever: you
+decide where the file goes.
+
+diagnose parses a bundle in memory (no Docker needed), detects the storage
+engine (nano/spool or ClickHouse), and reports structured findings without
+firing ClickHouse/Keeper/Vector false positives on nano/spool installs.
 
 load starts a throwaway ClickHouse in Docker on 127.0.0.1 (random port, random
 password in a 0600 file), parses the bundle into tables (logs, k8s_events,
@@ -221,21 +228,47 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
+RELEASE_VERSION_RE = re.compile(
+    r"^(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
+    r"(?:-(?P<pre>[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)*))?$"
+)
+
+
+def parse_version(version: str) -> tuple:
+    """Semver sort key supporting prereleases like '2.5.0-rc.1' (and optional leading 'v').
+    2.5.0-rc.1 < 2.5.0-rc.2 < 2.5.0-rc.10 < 2.5.0. Raises ValueError for invalid versions."""
+    raw = (version or "").strip()
+    if raw.startswith("v"):
+        raw = raw[1:]
+    m = RELEASE_VERSION_RE.fullmatch(raw)
+    if not m:
+        raise ValueError(f"not a release version: {version!r}")
+    major, minor, patch = int(m.group("major")), int(m.group("minor")), int(m.group("patch"))
+    pre = m.group("pre")
+    if not pre:
+        return (major, minor, patch, 1, ())
+    parts = tuple((0, int(p)) if p.isdigit() else (1, p.lower()) for p in pre.split("."))
+    return (major, minor, patch, 0, parts)
+
+
 def known_release_of(digest: str) -> list:
     return sorted((v for v, d in KNOWN_BUNDLE_TOOL_SHA256.items() if d == digest),
-                  key=lambda v: tuple(int(x) for x in v.split(".")))
+                  key=parse_version)
 
 
 def download_bundle_tool(version: str, dest_dir: str, fetch=None) -> tuple:
     """Fetch nano's tool for one release, verified against the pinned SHA-256 BEFORE anything is
     written or run. (path, sha256). Raises ValueError for an unknown release or a mismatch."""
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    raw = (version or "").strip()
+    if raw.startswith("v"):
+        raw = raw[1:]
+    if not RELEASE_VERSION_RE.fullmatch(raw):
         raise ValueError(f"not a release version: {version!r}")
-    expected = KNOWN_BUNDLE_TOOL_SHA256.get(version)
+    expected = KNOWN_BUNDLE_TOOL_SHA256.get(raw)
     if not expected:
-        raise ValueError(f"nano {version} has no pinned SHA-256 in this tool: pass --bundle-tool PATH "
+        raise ValueError(f"nano {raw} has no pinned SHA-256 in this tool: pass --bundle-tool PATH "
                          "(nano/scripts/nano-support-bundle from the chart you pulled), or update support")
-    url = NANO_RAW_URL.format(version=version)
+    url = NANO_RAW_URL.format(version=raw)
     if fetch is None:
         def fetch(u):
             with urllib.request.urlopen(u, timeout=60) as resp:
@@ -244,7 +277,7 @@ def download_bundle_tool(version: str, dest_dir: str, fetch=None) -> tuple:
     digest = hashlib.sha256(data).hexdigest()
     if digest != expected:
         raise ValueError(f"{url}: SHA-256 {digest} does not match the pinned {expected}; not run")
-    path = os.path.join(dest_dir, f"{BUNDLE_TOOL_NAME}-{version}")
+    path = os.path.join(dest_dir, f"{BUNDLE_TOOL_NAME}-{raw}")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
@@ -334,20 +367,185 @@ PG_PROBE_QUERIES = [
                           "last_checked_at, last_heartbeat_at, updated_at FROM license_status"),
 ]
 
+# Read-only metadata aggregate for nano/spool multi-VM segment catalogs (zero event data).
+NANOSTORE_PG_PROBE_QUERIES = [
+    ("nanostore-pg-segments",
+     "SELECT level, count(*) AS segment_count, coalesce(sum(row_count), 0) AS total_rows, "
+     "coalesce(sum(size_bytes), 0) AS total_bytes FROM nanostore_segments GROUP BY level ORDER BY level"),
+]
+
 # Health endpoints, asked from inside the containers (no credentials needed). The jobs port is
-# JOBS_PORT from the container's own environment (3003 on Compose). Vector's image has no HTTP
-# client, so Vector is asked from vector-netns, which shares its network namespace.
-HEALTH_PROBES = [
-    (("nano-api", "api"), "http://127.0.0.1:3000/health"),
-    (("nano-api", "api"), "http://127.0.0.1:3000/ready"),
-    (("nano-search", "search"), "http://127.0.0.1:3002/health"),
-    (("nano-search", "search"), "http://127.0.0.1:3002/ready"),
-    (("nano-jobs", "jobs"), "http://127.0.0.1:${JOBS_PORT:-3001}/health"),
+# JOBS_PORT from the container's own environment (3001 on nano/spool, 3003 on ClickHouse Compose).
+CORE_HEALTH_PROBES = [
+    (("nano-api", "nanosiem-api", "api"), "http://127.0.0.1:3000/health"),
+    (("nano-api", "nanosiem-api", "api"), "http://127.0.0.1:3000/ready"),
+    (("nano-search", "nanosiem-search", "search"), "http://127.0.0.1:3002/health"),
+    (("nano-search", "nanosiem-search", "search"), "http://127.0.0.1:3002/ready"),
+    (("nano-jobs", "nanosiem-jobs", "jobs"), "http://127.0.0.1:${JOBS_PORT:-3001}/health"),
+]
+
+# Vector's image has no HTTP client, so Vector is asked from vector-netns (ClickHouse installs only).
+VECTOR_HEALTH_PROBES = [
     (("vector-netns", "vector"), "http://127.0.0.1:8686/health"),
 ]
 
+# Kept for backwards compatibility with callers/tests referencing HEALTH_PROBES directly.
+HEALTH_PROBES = CORE_HEALTH_PROBES + VECTOR_HEALTH_PROBES
+
 VECTOR_TOPOLOGY_GQL = ('{"query":"{ components(first: 500) { edges { node { componentId componentType '
                        '__typename } } } }"}')
+
+# Operational metrics safe to keep from nano/spool /metrics (counters/gauges only, no event data).
+NANOSTORE_METRIC_RE = re.compile(
+    r"^(# (HELP|TYPE) )?[a-z_]*(nanostore|nano_ocsf|nano_spool|spool|wal_|disk_|segment|compact|"
+    r"manifest|tier0|breaker|parser|etch|forge|ingest|flush|backpressure|agentlane|cache_|gc_)"
+)
+
+
+def filter_nanostore_metrics(text: str) -> str:
+    keep = [line for line in text.splitlines() if NANOSTORE_METRIC_RE.search(line)]
+    return "\n".join(keep) + "\n" if keep else text[:2000]
+
+
+NANOSTORE_ENGINE_VALUES = frozenset({"nanostore", "spool", "nano/spool", "nano-spool"})
+CLICKHOUSE_ENGINE_VALUES = frozenset({"clickhouse", "ch"})
+NANOSTORE_CONTAINER_RE = re.compile(
+    r"(^|[-_])(nano-?ingest|nano-?compactor|nano-?ocsf(-?poc|-?ingest|-?compactor)?|"
+    r"nanostore|nano-?spool|nanosiem-agentlane|nano-agentlane|agentlane)([-_0-9]|$)",
+    re.I,
+)
+NANOSTORE_COMPACTOR_RE = re.compile(r"(^|[-_])(nano-?ocsf-?compactor|nano-?compactor|compactor)([-_0-9]|$)", re.I)
+NANOSTORE_INGEST_RE = re.compile(
+    r"(^|[-_])(nano-?ocsf-?poc|nano-?ocsf-?ingest|nano-?ingest|nanostore-?ingest|nano-?spool)([-_0-9]|$)",
+    re.I,
+)
+CLICKHOUSE_SERVER_RE = re.compile(r"(^|[-_])(clickhouse(-server|-proxy)?|keeper)([-_0-9]|$)", re.I)
+MIGRATOR_RE = re.compile(r"(migrat|preflight)", re.I)
+
+
+def _engine_label(engine: str) -> str:
+    return {
+        "nanostore": "nano/spool",
+        "clickhouse": "ClickHouse",
+        "dual": "nano/spool + ClickHouse (dual)",
+    }.get(engine, "unknown")
+
+
+def _resolve_engine(ns_ev: list, ch_ev: list, explicit: str | None = None) -> dict:
+    if explicit == "dual" or (ns_ev and ch_ev and explicit not in ("nanostore", "clickhouse")):
+        engine = "dual"
+    elif explicit == "nanostore" and not ch_ev:
+        engine = "nanostore"
+    elif explicit == "clickhouse" and not ns_ev:
+        engine = "clickhouse"
+    elif ns_ev and not ch_ev:
+        engine = "nanostore"
+    elif ch_ev and not ns_ev:
+        engine = "clickhouse"
+    elif explicit in ("nanostore", "clickhouse"):
+        engine = explicit
+    else:
+        engine = "unknown"
+    evidence = list(dict.fromkeys(ns_ev + ch_ev))
+    return {"engine": engine, "label": _engine_label(engine), "evidence": evidence}
+
+
+def is_nanostore_ingest_container(name: str, service: str = "", image: str = "") -> bool:
+    joined = f"{name} {service}"
+    if NANOSTORE_COMPACTOR_RE.search(joined) or MIGRATOR_RE.search(joined):
+        return False
+    return bool(NANOSTORE_INGEST_RE.search(joined) or ("nano-ocsf" in image.lower() and "compactor" not in joined.lower()))
+
+
+def is_clickhouse_server_container(name: str, service: str = "", image: str = "") -> bool:
+    joined = f"{name} {service}"
+    if MIGRATOR_RE.search(joined):
+        return False
+    return bool(CLICKHOUSE_SERVER_RE.search(joined) or "clickhouse-server" in image.lower())
+
+
+def detect_compose_engine(host) -> dict:
+    """Detect whether a ComposeHost install runs nano/spool or ClickHouse."""
+    ns_ev: list = []
+    ch_ev: list = []
+    explicit = None
+    env = {**(getattr(host, "env", None) or {}), **(getattr(host, "role", None) or {})}
+    raw_eng = (env.get("NANO_STORAGE_ENGINE") or env.get("STORAGE_BACKEND") or "").strip().lower()
+    if raw_eng in NANOSTORE_ENGINE_VALUES:
+        explicit = "nanostore"
+        ns_ev.append(f"env:NANO_STORAGE_ENGINE={raw_eng}")
+    elif raw_eng in CLICKHOUSE_ENGINE_VALUES:
+        explicit = "clickhouse"
+        ch_ev.append(f"env:NANO_STORAGE_ENGINE={raw_eng}")
+    elif raw_eng == "dual":
+        explicit = "dual"
+        ns_ev.append("env:NANO_STORAGE_ENGINE=dual")
+    compose_env = " ".join(env.get(k, "") for k in ("COMPOSE_FILE", "NANO_COMPOSE_FILE", "NANO_COMPOSE_OVERLAYS"))
+    if "docker-compose.nanostore" in compose_env:
+        ns_ev.append("compose:docker-compose.nanostore*.yml")
+    if env.get("NANO_OCSF_DATA_DIR") or env.get("NANO_OCSF_INGEST_URL") or env.get("NANO_OCSF_INGEST_URLS"):
+        ns_ev.append("env:NANO_OCSF_*")
+    for c in getattr(host, "containers", None) or []:
+        cname, svc, img = c.get("name", ""), c.get("service", ""), c.get("image", "")
+        if NANOSTORE_CONTAINER_RE.search(f"{cname} {svc}") or "nano-ocsf" in img.lower():
+            ns_ev.append(f"container:{svc or cname}")
+        elif is_clickhouse_server_container(cname, svc, img) or svc in ("vector", "vector-netns"):
+            ch_ev.append(f"container:{svc or cname}")
+    install_dir = getattr(host, "d", "") or ""
+    if not ns_ev and not ch_ev and install_dir:
+        for rel in ("docker-compose.nanostore.yml", "deploy/compose/docker-compose.nanostore.yml"):
+            if os.path.isfile(os.path.join(install_dir, rel)) and not os.path.isfile(
+                    os.path.join(install_dir, "docker-compose.opensource.yml")):
+                ns_ev.append(f"file:{rel}")
+                break
+    return _resolve_engine(ns_ev, ch_ev, explicit)
+
+
+def detect_kube_engine(pods: list) -> dict:
+    """Detect whether a Kubernetes namespace runs nano/spool or ClickHouse from its pods."""
+    ns_ev: list = []
+    ch_ev: list = []
+    for pod in pods or []:
+        pname = pod.get("name", "")
+        for cname, img in pod.get("containers", []):
+            joined = f"{pname} {cname}"
+            if NANOSTORE_CONTAINER_RE.search(joined) or "nano-ocsf" in img.lower():
+                ns_ev.append(f"pod:{pname}")
+            elif is_clickhouse_server_container(pname, cname, img) or cname == "vector":
+                ch_ev.append(f"pod:{pname}")
+    return _resolve_engine(ns_ev, ch_ev)
+
+
+def _parse_json_obj(text: str) -> dict | None:
+    stripped = (text or "").strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        obj = json.loads(stripped)
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _flatten_nanostore_health(obj: dict, container: str = "", url: str = "") -> dict:
+    """Normalize nano/spool /health or /readyz JSON into a flat row while preserving key signals."""
+    row = dict(obj)
+    if container:
+        row["container"] = container
+    if url:
+        row["url"] = url
+    t0 = obj.get("tier0_breaker")
+    if isinstance(t0, dict):
+        row["tier0_active_throttled_rules"] = t0.get("active_throttled_rules", 0)
+        row["tier0_signals_suppressed_total"] = t0.get("signals_suppressed_total", 0)
+        row["tier0_max_signals_per_rule_per_min"] = t0.get("max_signals_per_rule_per_min", 0)
+    ocsf = obj.get("nano_ocsf")
+    if isinstance(ocsf, dict):
+        row["segments"] = ocsf.get("segments")
+        row["total_rows"] = ocsf.get("total_rows")
+        row["generation"] = ocsf.get("generation")
+        row["pressure"] = ocsf.get("pressure")
+    return row
 
 
 TSV_ESCAPES = {"t": "\t", "n": " ", "r": " ", "\\": "\\", "'": "'", "0": ""}
@@ -426,6 +624,24 @@ def redact_tree(obj, redact):
     return redact(str(obj))
 
 
+# Fetch an internal nano/spool HTTP(S) endpoint from inside the container, respecting opt-in mTLS.
+NANOSTORE_CURL_SH = (
+    'scheme="${NANO_INTERNAL_SCHEME:-http}"; '
+    'u="${scheme}://127.0.0.1:${1}${2}"; '
+    'tls=""; '
+    'if [ -n "${NANO_INTERNAL_TLS_CLIENT_CERT_FILE:-}" ] && [ -n "${NANO_INTERNAL_TLS_CLIENT_KEY_FILE:-}" ]; then '
+    '  tls="--cert $NANO_INTERNAL_TLS_CLIENT_CERT_FILE --key $NANO_INTERNAL_TLS_CLIENT_KEY_FILE"; '
+    'fi; '
+    'if [ "${3:-none}" = "internal" ] && [ -n "${NANO_INTERNAL_CONTROL_TOKEN:-}" ]; then '
+    '  curl -fsS -k -m 5 $tls -H "X-Nano-Internal-Token: $NANO_INTERNAL_CONTROL_TOKEN" "$u" 2>&1; '
+    'elif [ "${3:-none}" = "bearer" ] && [ -n "${NANO_INTERNAL_CONTROL_TOKEN:-}" ]; then '
+    '  curl -fsS -k -m 5 $tls -H "Authorization: Bearer $NANO_INTERNAL_CONTROL_TOKEN" "$u" 2>&1; '
+    'else '
+    '  (curl -fsS -k -m 5 $tls "$u" || wget -qO- -T 5 "$u") 2>&1; '
+    'fi'
+)
+
+
 class Prober:
     """Runs read-only probes on a Compose host, reusing nano's own ComposeHost plumbing."""
 
@@ -436,6 +652,15 @@ class Prober:
         self.out: dict = {}
         self.host = sb.ComposeHost(install_dir, since_s, 1, redact)
         self.host.discover()
+        self.engine_info = detect_compose_engine(self.host)
+
+    @property
+    def is_nanostore_only(self) -> bool:
+        return self.engine_info["engine"] == "nanostore"
+
+    @property
+    def has_nanostore(self) -> bool:
+        return self.engine_info["engine"] in ("nanostore", "dual")
 
     def keep(self, name: str, ok: bool, rows=None, text: str | None = None, error: str | None = None) -> None:
         doc = {"ok": bool(ok)}
@@ -458,6 +683,18 @@ class Prober:
     def sh(self, name: str, cmd: list, timeout: int = 30) -> None:
         rc, out, err = run(cmd, timeout=timeout)
         self.keep(name, rc == 0, text=(out + (("\n[stderr] " + err) if err.strip() else ""))[-20000:])
+
+    def storage_engine(self) -> None:
+        self.keep("storage-engine", True, rows=[{
+            "engine": self.engine_info["engine"],
+            "label": self.engine_info["label"],
+            "evidence": ", ".join(self.engine_info["evidence"]),
+        }])
+
+    def _nanostore_ingest_containers(self) -> list:
+        return [c for c in self.host.containers
+                if c.get("state") == "running"
+                and is_nanostore_ingest_container(c.get("name", ""), c.get("service", ""), c.get("image", ""))]
 
     def containers(self) -> None:
         # docker inspect JSON, not a Go template: templates that touch .State.Health fail on
@@ -486,7 +723,16 @@ class Prober:
 
     def health(self) -> None:
         rows = []
-        for services, url in HEALTH_PROBES:
+        probes = list(CORE_HEALTH_PROBES)
+        if not self.is_nanostore_only:
+            probes += VECTOR_HEALTH_PROBES
+        # Isolated Agent Lane container (multi-VM nano/spool)
+        if any(self.host.container(s) for s in ("nanosiem-agentlane", "nano-agentlane", "agentlane")):
+            probes += [
+                (("nanosiem-agentlane", "nano-agentlane", "agentlane"), "http://127.0.0.1:${SEARCH_PORT:-3003}/health"),
+                (("nanosiem-agentlane", "nano-agentlane", "agentlane"), "http://127.0.0.1:${SEARCH_PORT:-3003}/ready"),
+            ]
+        for services, url in probes:
             name = next((n for n in (self.host.container(x) for x in services) if n), None)
             if not name:
                 rows.append({"service": services[0], "url": url, "ok": False, "detail": "container not running"})
@@ -497,9 +743,79 @@ class Prober:
             resolved, _, body = out.partition("\n")  # the URL as the container expanded it (JOBS_PORT)
             rows.append({"service": services[0], "via": name, "url": resolved.strip() or url, "ok": rc == 0,
                          "detail": (body or err).strip()[:1500]})
+        if self.has_nanostore:
+            for c in self._nanostore_ingest_containers():
+                for path in ("/health", "/readyz"):
+                    rc, out, err = run(["docker", "exec", c["name"], "sh", "-c", NANOSTORE_CURL_SH,
+                                        "sh", "18080", path, "none"], timeout=20)
+                    rows.append({"service": c["service"] or "nano-ingest", "via": c["name"],
+                                 "url": f"http://127.0.0.1:18080{path}", "ok": rc == 0,
+                                 "detail": (out or err).strip()[:1500]})
         self.keep("health", True, rows=rows)
 
+    def nanostore(self) -> None:
+        """Read-only nano/spool probes: ingest /health, /readyz, /stats, filtered /metrics, and search /health."""
+        if not self.has_nanostore:
+            return
+        ingest = self._nanostore_ingest_containers()
+        health_rows, ready_rows, stats_rows = [], [], []
+        for c in ingest:
+            cname = c["name"]
+            for path, target_rows in (("/health", health_rows), ("/readyz", ready_rows)):
+                rc, out, err = run(["docker", "exec", cname, "sh", "-c", NANOSTORE_CURL_SH,
+                                    "sh", "18080", path, "none"], timeout=20)
+                obj = _parse_json_obj(out)
+                if rc == 0 and obj is not None:
+                    target_rows.append(_flatten_nanostore_health(obj, container=cname,
+                                                                 url=f"http://127.0.0.1:18080{path}"))
+                else:
+                    target_rows.append({"container": cname, "url": f"http://127.0.0.1:18080{path}",
+                                        "status": "error", "ready": False,
+                                        "detail": (out or err).strip()[:500]})
+            rc, out, err = run(["docker", "exec", cname, "sh", "-c", NANOSTORE_CURL_SH,
+                                "sh", "18080", "/stats", "internal"], timeout=20)
+            obj = _parse_json_obj(out)
+            if rc == 0 and obj is not None:
+                stats_rows.append(_flatten_nanostore_health(obj, container=cname, url="http://127.0.0.1:18080/stats"))
+            else:
+                self.keep(f"nanostore-stats@{cname}", False,
+                          error=(out or err).strip()[:500] or "no answer on :18080/stats")
+            rc, out, err = run(["docker", "exec", cname, "sh", "-c", NANOSTORE_CURL_SH,
+                                "sh", "18080", "/metrics", "bearer"], timeout=30)
+            if rc == 0 and out.strip():
+                metric_name = "nanostore-metrics" if len(ingest) == 1 else f"nanostore-metrics@{cname}"
+                self.keep(metric_name, True, rows=parse_prometheus(filter_nanostore_metrics(out))[:5000])
+            else:
+                metric_name = "nanostore-metrics" if len(ingest) == 1 else f"nanostore-metrics@{cname}"
+                self.keep(metric_name, False, error=(out or err).strip()[:500] or "no answer on :18080/metrics")
+        if health_rows:
+            self.keep("nanostore-health", True, rows=health_rows)
+        elif not ingest:
+            self.keep("nanostore-health", False, error="no running nano/spool ingest container")
+        if ready_rows:
+            self.keep("nanostore-readyz", True, rows=ready_rows)
+        if stats_rows:
+            self.keep("nanostore-stats", True, rows=stats_rows)
+        # Search /health and /ready structured nano_ocsf status
+        search_rows = []
+        for svcs, port in ((("nanosiem-search", "nano-search", "search"), "3002"),
+                           (("nanosiem-agentlane", "nano-agentlane", "agentlane"), "3003")):
+            sname = next((n for n in (self.host.container(s) for s in svcs) if n), None)
+            if not sname:
+                continue
+            for path in ("/health", "/ready"):
+                rc, out, err = run(["docker", "exec", sname, "sh", "-c", NANOSTORE_CURL_SH,
+                                    "sh", port, path, "none"], timeout=20)
+                obj = _parse_json_obj(out)
+                if rc == 0 and obj is not None:
+                    search_rows.append(_flatten_nanostore_health(obj, container=sname,
+                                                                 url=f"http://127.0.0.1:{port}{path}"))
+        if search_rows:
+            self.keep("nanostore-search-health", True, rows=search_rows)
+
     def vector(self) -> None:
+        if self.is_nanostore_only:
+            return
         # Vector's image has no HTTP client. On Compose it shares the network namespace of the small
         # vector-netns container, which does, and which keeps running while Vector restarts.
         name = self.host.container("vector-netns") or self.host.container("vector")
@@ -531,6 +847,8 @@ class Prober:
     def vector_files(self) -> None:
         """Names, sizes and times of Vector's config files (never their contents), and which ones
         are not part of the release (git status on a git install)."""
+        if self.is_nanostore_only:
+            return
         base = os.path.join(self.host.d, "config", "vector")
         rows = []
         for root, dirs, names in os.walk(base):
@@ -554,6 +872,8 @@ class Prober:
             self.keep("vector-config-local-changes", rc == 0, rows=changed, error=None if rc == 0 else err[:300])
 
     def clickhouse(self) -> None:
+        if self.is_nanostore_only:
+            return
         if not self.host.container("clickhouse"):
             self.keep("clickhouse", False, error="clickhouse is not running on this host")
             return
@@ -584,6 +904,13 @@ class Prober:
             ok, text = self.host.pg_sql(sql)
             self.keep(name, ok, rows=tsv_rows(text) if ok else None,
                       error=None if ok else scrub_error_text(text, self.sb))
+        if self.has_nanostore:
+            has_tbl, chk = self.host.pg_sql("SELECT to_regclass('public.nanostore_segments') IS NOT NULL AS present")
+            if has_tbl and any(ln.strip() == "t" for ln in chk.splitlines()):
+                for name, sql in NANOSTORE_PG_PROBE_QUERIES:
+                    ok, text = self.host.pg_sql(sql)
+                    self.keep(name, ok, rows=tsv_rows(text) if ok else None,
+                              error=None if ok else scrub_error_text(text, self.sb))
 
     def system(self) -> None:
         for name, cmd in (("disk-free", ["df", "-P", "-B1"]), ("inodes-free", ["df", "-P", "-i"])):
@@ -611,15 +938,15 @@ class Prober:
         self.keep("kernel-oom", True, text=out[-8000:] or "(none found, or not readable without root)")
 
     def collect(self) -> dict:
-        for step in (self.containers, self.health, self.vector, self.vector_files, self.clickhouse, self.postgres,
-                     self.system):
+        for step in (self.storage_engine, self.containers, self.health, self.nanostore, self.vector,
+                     self.vector_files, self.clickhouse, self.postgres, self.system):
             try:
                 step()
             except Exception as err:  # one failed probe never loses the rest
                 self.keep(f"error-{step.__name__}", False, error=f"{type(err).__name__}: {err}")
         return {"tool": "support", "tool_version": TOOL_VERSION, "kind": "probes", "collected_utc": utc_now(),
                 "host": self.host.host_name, "since_seconds": self.since_s, "redactions": self.redact.count,
-                "contains_event_data": False, "probes": self.out}
+                "contains_event_data": False, "storage_engine": self.engine_info["engine"], "probes": self.out}
 
 
 # Kubernetes Secret data keys whose values are NOT secret: seeding them would erase user names,
@@ -736,8 +1063,24 @@ class KubeProber:
         self.kube = base
         self.ns = base + ["-n", args.namespace]
         self.pods: list = []
+        self.engine_info: dict = {"engine": "unknown", "label": "unknown", "evidence": []}
 
     keep = Prober.keep
+
+    @property
+    def is_nanostore_only(self) -> bool:
+        return self.engine_info["engine"] == "nanostore"
+
+    @property
+    def has_nanostore(self) -> bool:
+        return self.engine_info["engine"] in ("nanostore", "dual")
+
+    def storage_engine(self) -> None:
+        self.keep("storage-engine", True, rows=[{
+            "engine": self.engine_info["engine"],
+            "label": self.engine_info["label"],
+            "evidence": ", ".join(self.engine_info["evidence"]),
+        }])
 
     def load_secrets(self) -> None:
         """Add the namespace's Secret values to the redactor (in memory only, never written), so a
@@ -788,12 +1131,67 @@ class KubeProber:
                 self.pods.append({"name": meta.get("name"), "phase": status.get("phase"),
                                   "containers": [(c.get("name"), c.get("image", "")) for c in spec.get("containers", [])]})
         self.keep("containers", rc == 0, rows=rows, error=None if rc == 0 else err[:500])
+        self.engine_info = detect_kube_engine(self.pods)
+        self.storage_engine()
 
     def _exec(self, pod: str, container: str, script: str, *args, timeout: int = 90) -> tuple:
         rc, out, err = run(self.exec_argv(pod, container, script, *args), timeout=timeout)
         return rc == 0, out + (("\n[stderr] " + err) if err.strip() and rc != 0 else "")
 
+    def nanostore(self) -> None:
+        if not self.has_nanostore:
+            return
+        ingest = [p for p in self.pods if p["phase"] == "Running"
+                  and any(is_nanostore_ingest_container(p["name"], c, img) for c, img in p["containers"])]
+        health_rows, ready_rows, stats_rows = [], [], []
+        for pod in ingest[:4]:
+            cname = next((c for c, img in pod["containers"]
+                          if is_nanostore_ingest_container(pod["name"], c, img)), pod["containers"][0][0])
+            for path, target_rows in (("/health", health_rows), ("/readyz", ready_rows)):
+                ok, out = self._exec(pod["name"], cname, NANOSTORE_CURL_SH, "sh", "18080", path, "none", timeout=20)
+                obj = _parse_json_obj(out)
+                if ok and obj is not None:
+                    target_rows.append(_flatten_nanostore_health(obj, container=pod["name"],
+                                                                 url=f"http://127.0.0.1:18080{path}"))
+                else:
+                    target_rows.append({"container": pod["name"], "url": f"http://127.0.0.1:18080{path}",
+                                        "status": "error", "ready": False, "detail": out.strip()[:500]})
+            ok, out = self._exec(pod["name"], cname, NANOSTORE_CURL_SH, "sh", "18080", "/stats", "internal", timeout=20)
+            obj = _parse_json_obj(out)
+            if ok and obj is not None:
+                stats_rows.append(_flatten_nanostore_health(obj, container=pod["name"],
+                                                            url="http://127.0.0.1:18080/stats"))
+            else:
+                self.keep(f"nanostore-stats@{pod['name']}", False, error=out.strip()[:500] or "no answer on :18080/stats")
+            ok, out = self._exec(pod["name"], cname, NANOSTORE_CURL_SH, "sh", "18080", "/metrics", "bearer", timeout=30)
+            if ok and out.strip():
+                self.keep(f"nanostore-metrics@{pod['name']}", True,
+                          rows=parse_prometheus(filter_nanostore_metrics(out))[:5000])
+            else:
+                self.keep(f"nanostore-metrics@{pod['name']}", False, error=out.strip()[:300] or "no answer on :18080/metrics")
+        if health_rows:
+            self.keep("nanostore-health", True, rows=health_rows)
+        if ready_rows:
+            self.keep("nanostore-readyz", True, rows=ready_rows)
+        if stats_rows:
+            self.keep("nanostore-stats", True, rows=stats_rows)
+        search_rows = []
+        for pod in [p for p in self.pods if p["phase"] == "Running"
+                    and ("search" in p["name"] or "agentlane" in p["name"])][:4]:
+            cname = pod["containers"][0][0]
+            port = "3003" if "agentlane" in pod["name"] else "3002"
+            for path in ("/health", "/ready"):
+                ok, out = self._exec(pod["name"], cname, NANOSTORE_CURL_SH, "sh", port, path, "none", timeout=20)
+                obj = _parse_json_obj(out)
+                if ok and obj is not None:
+                    search_rows.append(_flatten_nanostore_health(obj, container=pod["name"],
+                                                                 url=f"http://127.0.0.1:{port}{path}"))
+        if search_rows:
+            self.keep("nanostore-search-health", True, rows=search_rows)
+
     def clickhouse(self) -> None:
+        if self.is_nanostore_only:
+            return
         ch = [p for p in self.pods if p["phase"] == "Running" and "keeper" not in p["name"]
               and any("clickhouse-server" in img or c == "clickhouse" for c, img in p["containers"])]
         for pod in ch[:3]:
@@ -822,11 +1220,21 @@ class KubeProber:
             ok, text = self._exec(pod["name"], cname, script, "sh", sql)  # $0 = "sh", $1 = the SQL
             self.keep(name, ok, rows=tsv_rows(text) if ok else None,
                       error=None if ok else scrub_error_text(text, self.sb))
+        if self.has_nanostore:
+            has_tbl, chk = self._exec(pod["name"], cname, script, "sh",
+                                      "SELECT to_regclass('public.nanostore_segments') IS NOT NULL AS present")
+            if has_tbl and any(ln.strip() == "t" for ln in chk.splitlines()):
+                for name, sql in NANOSTORE_PG_PROBE_QUERIES:
+                    ok, text = self._exec(pod["name"], cname, script, "sh", sql)
+                    self.keep(name, ok, rows=tsv_rows(text) if ok else None,
+                              error=None if ok else scrub_error_text(text, self.sb))
 
     def vector(self) -> None:
         """Vector's image has no HTTP client. On Helm its pod has a curl sidecar (config-consumer)
         that shares the network namespace; the metrics port also answers through the API server's
         pod proxy. Either way, nothing runs inside the vector container."""
+        if self.is_nanostore_only:
+            return
         vec = [p for p in self.pods if p["phase"] == "Running" and any(c == "vector" for c, _ in p["containers"])]
         for pod in vec[:2]:
             helper = next((c for c, img in pod["containers"] if c != "vector" and
@@ -861,14 +1269,16 @@ class KubeProber:
         self.keep("pod-usage", rc == 0, text=(out or err)[:20000])
 
     def collect(self) -> dict:
-        for step in (self.load_secrets, self.discover, self.clickhouse, self.postgres, self.vector, self.nodes):
+        for step in (self.load_secrets, self.discover, self.nanostore, self.clickhouse, self.postgres,
+                     self.vector, self.nodes):
             try:
                 step()
             except Exception as err:
                 self.keep(f"error-{step.__name__}", False, error=f"{type(err).__name__}: {err}")
         return {"tool": "support", "tool_version": TOOL_VERSION, "kind": "probes", "collected_utc": utc_now(),
                 "host": f"k8s:{self.args.namespace}", "since_seconds": self.args.since,
-                "redactions": self.redact.count, "contains_event_data": False, "probes": self.out}
+                "redactions": self.redact.count, "contains_event_data": False,
+                "storage_engine": self.engine_info["engine"], "probes": self.out}
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1148,7 +1558,7 @@ def _collect_local(args, work: str, since: int) -> int:
     eprint(f"support collect: install {install_dir} (nano {version}), last {since // 3600}h"
            f"{'' if since % 3600 == 0 else f' {since % 3600 // 60}m'}")
     eprint(f"  1. nano's own bundle tool: {tool} ({tool_identity(tool)})")
-    eprint("  2. " + ("live probes: health, migrations, Vector, ClickHouse, PostgreSQL, disk, memory"
+    eprint("  2. " + ("live probes: health, migrations, nano/spool or Vector+ClickHouse, PostgreSQL, disk, memory"
                      if not args.no_probes else "live probes: skipped (--no-probes)"))
     eprint(NEVER_COLLECTED)
     if not ask("Collect now? Everything stays in a private temporary folder until you approve the preview.",
@@ -1519,16 +1929,29 @@ def parse_log_line(line: str) -> dict:
     return out
 
 
-SERVICE_HINTS = [("nano-api", "api"), ("nanosiem-api", "api"), ("search", "search"), ("jobs", "jobs"),
-                 ("vector-config-consumer", "vector-config-consumer"), ("vector", "vector"),
-                 ("clickhouse-proxy", "clickhouse-proxy"), ("clickhouse", "clickhouse"), ("keeper", "keeper"),
-                 ("postgres", "postgres"), ("patroni", "postgres"), ("valkey", "valkey"), ("dragonfly", "valkey"),
-                 ("migrate", "migrate"), ("web", "web"), ("nginx", "web"), ("tenzir", "tenzir"),
-                 ("connector", "connector-runner")]
+SERVICE_HINTS = [
+    ("nano-api", "api"), ("nanosiem-api", "api"),
+    ("nanosiem-agentlane", "agentlane"), ("nano-agentlane", "agentlane"), ("agentlane", "agentlane"),
+    ("search", "search"), ("jobs", "jobs"),
+    ("nano-ocsf-compactor", "nano-compactor"), ("nano-compactor", "nano-compactor"),
+    ("nanostore-compactor", "nano-compactor"), ("compactor", "nano-compactor"),
+    ("nano-ocsf-ingest", "nano-ingest"), ("nano-ocsf-poc", "nano-ingest"), ("nano-ingest", "nano-ingest"),
+    ("nanostore-ingest", "nano-ingest"), ("nanostore", "nano-ingest"), ("nano-spool", "nano-ingest"),
+    ("vector-config-consumer", "vector-config-consumer"), ("vector", "vector"),
+    ("clickhouse-proxy", "clickhouse-proxy"), ("migrator", "migrate"), ("migrate", "migrate"),
+    ("clickhouse", "clickhouse"), ("keeper", "keeper"),
+    ("postgres", "postgres"), ("patroni", "postgres"),
+    ("valkey", "valkey"), ("dragonfly", "valkey"), ("redis", "redis"),
+    ("rustfs", "rustfs"),
+    ("web", "web"), ("nginx", "web"),
+    ("tenzir", "tenzir"), ("connector", "connector-runner"),
+]
 
 
 def guess_service(name: str) -> str:
     n = name.lower()
+    if n == "lb" or re.search(r"(^|[-_])lb([-_]\d+)?$", n):
+        return "lb"
     for hint, svc in SERVICE_HINTS:
         if hint in n:
             return svc
@@ -1681,6 +2104,8 @@ class Bundle:
         self.probes: list = []
         self.collected: _dt.datetime | None = None
         self.notes: list = []
+        self.file_names: list = []
+        self.engine_info: dict = {"engine": "unknown", "label": "unknown", "evidence": []}
 
     # -- input --
     @classmethod
@@ -1727,6 +2152,7 @@ class Bundle:
             if parts and parts[0].startswith(("nano-support-", "nano-support")) and len(parts) > 1:
                 parts = parts[1:]
             norm["/".join(parts)] = text
+        self.file_names = sorted(norm)
         manifest = norm.get("MANIFEST.json")
         if manifest:
             with contextlib.suppress(ValueError):
@@ -1749,6 +2175,11 @@ class Bundle:
                 self.ingest_file(name, text)
             except Exception as err:  # a bad file never stops the load
                 self.notes.append(f"{name}: {type(err).__name__}: {err}")
+        self.engine_info = detect_bundle_engine(self)
+        self.fact("", "storage.engine", self.engine_info["engine"])
+        self.fact("", "storage.engine_label", self.engine_info["label"])
+        if self.engine_info["evidence"]:
+            self.fact("", "storage.engine_evidence", ", ".join(self.engine_info["evidence"]))
 
     def fact(self, host: str, key: str, value) -> None:
         self.facts.append({"host": host or "", "key": key, "value": "" if value is None else str(value)})
@@ -1757,6 +2188,28 @@ class Bundle:
         self.probes.append({"host": host or "", "source": source, "name": name, "ok": 1 if ok else 0,
                             "row": len([p for p in self.probes if p["name"] == name and p["host"] == (host or "")]),
                             "value": value if isinstance(value, dict) else {"value": value}, "text": text})
+
+    def _ingest_json_section(self, host: str, pname: str, body: str, ok: bool) -> bool:
+        """If body is a JSON object or list, store structured probe row(s). Returns True when handled."""
+        stripped = body.strip()
+        if not stripped or stripped[0] not in "{[":
+            return False
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            return False
+        if isinstance(parsed, dict):
+            self.probe(host, "bundle", pname, _flatten_nanostore_health(parsed), ok=ok)
+            return True
+        if isinstance(parsed, list):
+            if not parsed:
+                self.probe(host, "bundle", pname, {}, ok=ok)
+            else:
+                for item in parsed:
+                    row = _flatten_nanostore_health(item) if isinstance(item, dict) else {"value": item}
+                    self.probe(host, "bundle", pname, row, ok=ok)
+            return True
+        return False
 
     def ingest_file(self, name: str, text: str) -> None:
         parts = name.split("/")
@@ -1798,30 +2251,51 @@ class Bundle:
             for row in parse_k8s_events(text, self.collected):
                 self.k8s_events.append(row)
             return
+        if rel.startswith("nanostore/") and rel.endswith(".json"):
+            sec_name = re.sub(r"\.json$", "", rel[len("nanostore/"):])
+            pname = f"nanostore:{sec_name}"
+            if not self._ingest_json_section(host, pname, text, ok=True):
+                self.probe(host, "bundle", pname, {}, ok=False, text=text[:200000])
+            return
         if base == "release.txt":
             for _title, body in sections("## release\n" + text):
                 for k, v in kv_lines(body).items():
                     if not k.startswith("#"):
                         self.fact(host, f"release.{k}", v)
-        # Every other text file: '## section' blocks, tables become rows.
+        # Every other text file: '## section' blocks, JSON / Prometheus / tables become rows.
         stem = re.sub(r"\.txt$", "", rel)
+        is_nanostore_file = stem == "nanostore" or rel.startswith("nanostore/")
         for title, body in sections(text):
             failed = title.endswith("(FAILED)")
             title = title[:-len("(FAILED)")].strip() if failed else title
             pname = f"{stem}:{title}" if title else stem
+            is_ok = not failed and not body.startswith("sh: ")
             if (stem.startswith("vector") and "metrics" in title.lower()) or rel.startswith("vector/"):
                 prom = parse_prometheus(body)
                 if prom:
                     for row in prom:
                         self.probe(host, "bundle", pname, row)
                     continue
+            if is_nanostore_file and ("metrics" in title.lower() or "prometheus" in title.lower()):
+                prom = parse_prometheus(body)
+                if prom:
+                    for row in prom:
+                        self.probe(host, "bundle", pname, row, ok=is_ok)
+                    continue
+            if is_nanostore_file and self._ingest_json_section(host, pname, body, ok=is_ok):
+                continue
             rows = None if failed else (table_rows(body) or parse_fixed_table(body))
             if rows:
                 for row in rows:
                     self.probe(host, "bundle", pname, row)
+            elif is_nanostore_file and is_ok:
+                kv = {k: coerce(v) for k, v in kv_lines(body).items()}
+                if kv:
+                    self.probe(host, "bundle", pname, kv, ok=True, text=body[:200000])
+                else:
+                    self.probe(host, "bundle", pname, {}, ok=is_ok, text=body[:200000])
             else:
-                self.probe(host, "bundle", pname, {}, ok=not failed and not body.startswith("sh: "),
-                           text=body[:200000])
+                self.probe(host, "bundle", pname, {}, ok=is_ok, text=body[:200000])
             if stem == "host" and title == "host":
                 for k, v in kv_lines(body).items():
                     self.fact(host, f"host.{k}", v)
@@ -1834,7 +2308,7 @@ class Bundle:
         previous = rel.endswith(".previous.log")
         if len(parts) == 3:  # logs/<pod>/<container>.log (Kubernetes)
             container = parts[1]
-            service = re.sub(r"(\.previous)?\.log$", "", parts[2])
+            service = guess_service(re.sub(r"(\.previous)?\.log$", "", parts[2]))
         else:
             container = re.sub(r"(\.previous)?\.log$", "", parts[-1])
             service = guess_service(container)
@@ -1854,6 +2328,8 @@ class Bundle:
     def ingest_probes(self, doc: dict) -> None:
         host = doc.get("host", "")
         self.fact(host, "probes.collected_utc", doc.get("collected_utc"))
+        if doc.get("storage_engine"):
+            self.fact(host, "probes.storage_engine", doc.get("storage_engine"))
         for name, res in (doc.get("probes") or {}).items():
             ok = bool(res.get("ok"))
             rows = res.get("rows")
@@ -1863,6 +2339,819 @@ class Bundle:
             else:
                 self.probe(host, "live", name, {"error": res.get("error")} if res.get("error") else {}, ok=ok,
                            text=str(res.get("text") or "")[:200000])
+
+
+# ------------------------------------------------------------------------------------------------
+# Engine detection and pure-Python bundle diagnostics (no Docker required)
+# ------------------------------------------------------------------------------------------------
+
+_STORAGE_BACKEND_RE = re.compile(r'(?i)["\']?storage[_-]?(?:backend|engine)["\']?\s*[:=]\s*["\']?([a-z0-9/_-]+)')
+_COMPOSE_NANOSTORE_RE = re.compile(r"docker-compose\.nanostore[a-z0-9._-]*\.ya?ml", re.I)
+
+
+def detect_bundle_engine(bundle: Bundle) -> dict:
+    """Detect whether a parsed Bundle came from nano/spool, ClickHouse, or a dual-engine install."""
+    ns_ev: list = []
+    ch_ev: list = []
+    explicit = None
+
+    # 1. File-name markers (nanostore.txt, nanostore/*, clickhouse.txt, vector.txt)
+    for fname in bundle.file_names:
+        parts = fname.split("/")
+        rel = "/".join(parts[2:]) if len(parts) >= 3 and parts[0] == "hosts" else fname
+        base = rel.split("/")[-1]
+        if base == "nanostore.txt" or rel.startswith("nanostore/"):
+            ns_ev.append("file:nanostore.txt" if base == "nanostore.txt" else f"file:{rel}")
+        elif base == "clickhouse.txt" or rel.startswith("clickhouse/"):
+            ch_ev.append("file:clickhouse.txt" if base == "clickhouse.txt" else f"file:{rel}")
+        elif base == "vector.txt" or rel.startswith("vector/"):
+            ch_ev.append("file:vector.txt" if base == "vector.txt" else f"file:{rel}")
+
+    # 2. Fact markers (NANO_STORAGE_ENGINE, storage_backend, docker-compose.nanostore*.yml, NANO_OCSF_*)
+    for f in bundle.facts:
+        key, val = f["key"], f["value"].strip()
+        low = val.lower()
+        if key in ("env.NANO_STORAGE_ENGINE", "release.NANO_STORAGE_ENGINE", "manifest.storage_engine",
+                   "manifest.storage_backend", "host.storage_backend", "host.storage_engine",
+                   "release.storage_backend", "probes.storage_engine"):
+            if low in NANOSTORE_ENGINE_VALUES:
+                explicit = "nanostore"
+                ns_ev.append(f"{key}={val}")
+            elif low in CLICKHOUSE_ENGINE_VALUES:
+                explicit = "clickhouse"
+                ch_ev.append(f"{key}={val}")
+            elif low == "dual":
+                explicit = "dual"
+                ns_ev.append(f"{key}=dual")
+        if _COMPOSE_NANOSTORE_RE.search(val):
+            ns_ev.append("compose:docker-compose.nanostore*.yml")
+        if key in ("env.NANO_OCSF_DATA_DIR", "env.NANO_OCSF_INGEST_URL", "env.NANO_OCSF_INGEST_URLS",
+                   "env.NANO_CATALOG_URL", "env.NANO_OCSF_MAX_WAL_BYTES") and val:
+            ns_ev.append(f"env:{key[4:]}")
+
+    # 3. Probe markers (containers, compose ps, cluster pods, helm values, nanostore/health JSON, ch probes)
+    for p in bundle.probes:
+        pname = p["name"]
+        val = p["value"] if isinstance(p["value"], dict) else {}
+        text = p.get("text") or ""
+        if pname == "storage-engine" and val.get("engine"):
+            eng = str(val.get("engine")).lower()
+            if eng in NANOSTORE_ENGINE_VALUES:
+                explicit = "nanostore"
+                ns_ev.append("probe:storage-engine=nanostore")
+            elif eng in CLICKHOUSE_ENGINE_VALUES:
+                explicit = "clickhouse"
+                ch_ev.append("probe:storage-engine=clickhouse")
+            elif eng == "dual":
+                explicit = "dual"
+                ns_ev.append("probe:storage-engine=dual")
+        elif pname.startswith(("nanostore:", "nanostore/", "nanostore-")):
+            ns_ev.append(f"probe:{pname.split(':')[0]}")
+        elif pname == "containers":
+            cname = str(val.get("container") or val.get("pod") or "")
+            svc = str(val.get("service") or "")
+            img = str(val.get("image") or "")
+            if NANOSTORE_CONTAINER_RE.search(f"{cname} {svc}") or "nano-ocsf" in img.lower():
+                ns_ev.append(f"container:{svc or cname}")
+            elif is_clickhouse_server_container(cname, svc, img) or svc in ("vector", "vector-netns"):
+                ch_ev.append(f"container:{svc or cname}")
+        elif pname == "compose:compose ps":
+            cname = str(val.get("NAME") or "")
+            svc = str(val.get("SERVICE") or "")
+            img = str(val.get("IMAGE") or "")
+            if NANOSTORE_CONTAINER_RE.search(f"{cname} {svc}") or "nano-ocsf" in img.lower():
+                ns_ev.append(f"compose:{svc or cname}")
+            elif is_clickhouse_server_container(cname, svc, img) or svc in ("vector", "vector-netns"):
+                ch_ev.append(f"compose:{svc or cname}")
+        elif pname in ("cluster:pods", "cluster:workloads"):
+            obj_name = str(val.get("NAME") or "")
+            if NANOSTORE_CONTAINER_RE.search(obj_name):
+                ns_ev.append(f"pod:{obj_name}")
+            elif is_clickhouse_server_container(obj_name) or "vector" in obj_name.lower():
+                ch_ev.append(f"pod:{obj_name}")
+        elif pname == "health":
+            detail_obj = _parse_json_obj(str(val.get("detail") or ""))
+            if detail_obj and (
+                "nano_ocsf" in detail_obj
+                or "wal_cap_exceeded" in detail_obj
+                or "disk_backpressured" in detail_obj
+                or "tier0_breaker" in detail_obj
+            ):
+                ns_ev.append("health:nano_ocsf")
+        elif pname.startswith(("ch-", "clickhouse:")) and p.get("ok"):
+            ch_ev.append(f"probe:{pname.split(':')[0]}")
+
+        # Check storage_backend / docker-compose.nanostore*.yml in text sections (helm.txt, host.txt, etc.)
+        if text:
+            if _COMPOSE_NANOSTORE_RE.search(text):
+                ns_ev.append("text:docker-compose.nanostore*.yml")
+            m = _STORAGE_BACKEND_RE.search(text)
+            if m:
+                backend = m.group(1).lower()
+                if backend in NANOSTORE_ENGINE_VALUES:
+                    explicit = explicit or "nanostore"
+                    ns_ev.append(f"storage_backend:{backend}")
+                elif backend in CLICKHOUSE_ENGINE_VALUES:
+                    explicit = explicit or "clickhouse"
+                    ch_ev.append(f"storage_backend:{backend}")
+
+    # 4. Log service hints
+    log_services = {r["service"] for r in bundle.logs}
+    if "nano-ingest" in log_services or "nano-compactor" in log_services or "agentlane" in log_services:
+        ns_ev.append("logs:nano-ingest/compactor")
+    if "clickhouse" in log_services or "keeper" in log_services or "vector" in log_services:
+        ch_ev.append("logs:clickhouse/vector")
+
+    return _resolve_engine(ns_ev, ch_ev, explicit)
+
+
+def _as_bool(v) -> bool | None:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("true", "1", "yes", "t"):
+            return True
+        if low in ("false", "0", "no", "f"):
+            return False
+    return None
+
+
+def _as_float(v) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return float(v.strip().rstrip("%"))
+        except ValueError:
+            return None
+    return None
+
+
+def _as_int(v) -> int | None:
+    f = _as_float(v)
+    return int(f) if f is not None else None
+
+
+def _is_legacy_ch_or_vector_name(name: str) -> bool:
+    low = (name or "").lower()
+    if MIGRATOR_RE.search(low):
+        return False
+    return any(tok in low for tok in ("clickhouse", "keeper", "vector"))
+
+
+def analyze_bundle(bundle: Bundle) -> dict:
+    """Engine-aware diagnostics for a parsed Bundle. Never fires ClickHouse/Keeper/Vector
+    false positives on pure nano/spool bundles; preserves full ClickHouse diagnostics."""
+    eng = bundle.engine_info or detect_bundle_engine(bundle)
+    engine = eng["engine"]
+    facts = {}
+    for f in bundle.facts:
+        facts.setdefault(f["key"], f["value"])
+
+    version = (facts.get("manifest.version") or facts.get("release.NANO_VERSION")
+               or facts.get("env.NANO_VERSION") or facts.get("host.version") or "")
+    edition = (facts.get("manifest.edition") or facts.get("release.NANO_EDITION")
+               or facts.get("env.NANO_EDITION") or facts.get("host.edition") or "")
+    mode = facts.get("manifest.mode") or facts.get("host.mode") or ""
+
+    findings: list = []
+    seen: set = set()
+
+    def add(fid: str, severity: str, component: str, title: str, detail: str,
+            runbook: str = "", host: str = "") -> None:
+        key = (fid, host or "", component)
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append({
+            "id": fid,
+            "severity": severity,
+            "component": component,
+            "title": title,
+            "detail": detail,
+            "runbook": runbook,
+            "host": host or "",
+        })
+
+    # -- 1. Containers & pods (live probe preferred, fallback to bundle containers / compose ps) --
+    live_containers = [p for p in bundle.probes if p["name"] == "containers" and p["source"] == "live"]
+    bundle_containers = [p for p in bundle.probes if p["name"] == "containers" and p["source"] == "bundle"]
+    container_rows = live_containers or bundle_containers
+    for p in container_rows:
+        v = p["value"] if isinstance(p["value"], dict) else {}
+        host = p.get("host", "")
+        cname = str(v.get("container") or v.get("pod") or "")
+        svc = str(v.get("service") or "")
+        joined = f"{cname} {svc}".strip()
+        if engine == "nanostore" and _is_legacy_ch_or_vector_name(joined):
+            continue
+        state = str(v.get("state") or "").lower()
+        status = str(v.get("status") or "")
+        health = str(v.get("health") or "").lower()
+        restarts = _as_int(v.get("restarts")) or 0
+        exit_code = _as_int(v.get("exit_code"))
+        oom = _as_bool(v.get("oom_killed")) is True
+        restarting = _as_bool(v.get("restarting")) is True or status.startswith("Restarting")
+        waiting_reason = str(v.get("waiting_reason") or "")
+        last_reason = str(v.get("last_reason") or "")
+        is_migrator = bool(MIGRATOR_RE.search(joined))
+
+        if is_migrator and exit_code == 0 and not oom and not restarting:
+            continue  # one-shot migrator exited cleanly
+
+        comp = guess_service(svc or cname) if (svc or cname) else "containers"
+        rb = ""
+        if comp == "vector":
+            rb = "runbook-vector-crash-loop.md"
+        elif comp == "clickhouse":
+            rb = "runbook-clickhouse-disk-oom-parts.md"
+        elif comp == "nano-compactor" or comp == "rustfs":
+            rb = "runbook-nanostore-compactor-manifest.md"
+        elif comp == "nano-ingest":
+            rb = "runbook-nanostore-disk-wal-backpressure.md"
+        elif comp == "agentlane":
+            rb = "runbook-nanostore-agentlane.md"
+        elif comp == "migrate":
+            rb = "runbook-migrations-stuck.md"
+
+        if oom or exit_code == 137 or last_reason == "OOMKilled":
+            add(f"containers.oom_killed.{cname}", "critical", comp,
+                f"Container {cname} was OOM-killed (exit 137)",
+                f"service={svc or comp} restarts={restarts} exit_code={exit_code} status={status}",
+                runbook=rb, host=host)
+        elif comp == "vector" and exit_code == 78 and engine != "nanostore":
+            add("vector.crash_loop", "critical", "vector",
+                f"Vector container {cname} is crash-looping with exit 78 (configuration error)",
+                f"restarts={restarts} status={status}",
+                runbook="runbook-vector-crash-loop.md", host=host)
+        elif restarting or waiting_reason == "CrashLoopBackOff":
+            add(f"containers.restarting.{cname}", "critical", comp,
+                f"Container {cname} is restarting in a loop",
+                f"service={svc or comp} restarts={restarts} exit_code={exit_code} status={status or waiting_reason}",
+                runbook=rb, host=host)
+        elif health == "unhealthy" or (_as_int(v.get("failing_streak")) or 0) > 0:
+            add(f"containers.unhealthy.{cname}", "critical", comp,
+                f"Container {cname} health check is failing",
+                f"service={svc or comp} health={health} failing_streak={v.get('failing_streak')} status={status}",
+                runbook=rb, host=host)
+        elif state in ("exited", "dead") and exit_code not in (None, 0):
+            add(f"containers.exited.{cname}", "critical", comp,
+                f"Container {cname} exited with code {exit_code}",
+                f"service={svc or comp} status={status} restarts={restarts}",
+                runbook=rb, host=host)
+        elif restarts >= 3:
+            add(f"containers.restarts.{cname}", "warning", comp,
+                f"Container {cname} restarted {restarts} times",
+                f"service={svc or comp} status={status} exit_code={exit_code}",
+                runbook=rb, host=host)
+
+    # Also check compose ps when no live containers probe captured a restarting container
+    if not live_containers:
+        for p in bundle.probes:
+            if p["name"] != "compose:compose ps":
+                continue
+            v = p["value"] if isinstance(p["value"], dict) else {}
+            host = p.get("host", "")
+            cname = str(v.get("NAME") or "")
+            svc = str(v.get("SERVICE") or "")
+            status = str(v.get("STATUS") or "")
+            if engine == "nanostore" and _is_legacy_ch_or_vector_name(f"{cname} {svc}"):
+                continue
+            if status.startswith("Restarting (78)") and "vector" in f"{cname} {svc}".lower() and engine != "nanostore":
+                add("vector.crash_loop", "critical", "vector",
+                    f"Vector container {cname} is crash-looping with exit 78 (configuration error)",
+                    f"compose ps status={status}", runbook="runbook-vector-crash-loop.md", host=host)
+            elif status.startswith("Restarting"):
+                comp = guess_service(svc or cname)
+                add(f"containers.restarting.{cname}", "critical", comp,
+                    f"Container {cname} is restarting", f"compose ps status={status}", host=host)
+            elif "(unhealthy)" in status.lower():
+                comp = guess_service(svc or cname)
+                add(f"containers.unhealthy.{cname}", "critical", comp,
+                    f"Container {cname} is unhealthy", f"compose ps status={status}", host=host)
+
+    # -- 2. Live health endpoint probes --
+    embedded_nanostore_payloads: list = []  # (host, source_label, dict)
+    for p in bundle.probes:
+        if p["name"] != "health":
+            continue
+        v = p["value"] if isinstance(p["value"], dict) else {}
+        host = p.get("host", "")
+        svc = str(v.get("service") or "")
+        url = str(v.get("url") or "")
+        detail = str(v.get("detail") or "")
+        ok = _as_bool(v.get("ok"))
+        if engine == "nanostore" and (_is_legacy_ch_or_vector_name(svc) or ":8686" in url):
+            continue
+        parsed_detail = _parse_json_obj(detail)
+        if parsed_detail is not None and (
+            ":18080" in url or ":3002" in url or ":3003" in url
+            or "nano_ocsf" in parsed_detail or "disk_backpressured" in parsed_detail
+            or "wal_cap_exceeded" in parsed_detail or "tier0_breaker" in parsed_detail
+            or "allowlist_required" in parsed_detail or "internal_cidrs_error" in parsed_detail
+        ):
+            embedded_nanostore_payloads.append((host, f"{svc or 'health'} ({url})", parsed_detail))
+        if ok is False:
+            if ":8686" in url or "vector" in svc.lower():
+                add("vector.api_unreachable", "critical", "vector",
+                    "Vector health endpoint (:8686/health) is unreachable",
+                    f"url={url} detail={detail[:200]}", runbook="runbook-vector-crash-loop.md", host=host)
+            else:
+                comp = guess_service(svc) if svc else "health"
+                rb = "runbook-nanostore-disk-wal-backpressure.md" if ":18080" in url else (
+                    "runbook-nanostore-agentlane.md" if ":3003" in url or comp == "agentlane" else "")
+                add(f"health.failed.{svc}.{url}", "critical", comp,
+                    f"Health endpoint failed for {svc or url}",
+                    f"url={url} detail={detail[:200]}", runbook=rb, host=host)
+
+    # -- 3. Host disk space --
+    for p in bundle.probes:
+        host = p.get("host", "")
+        v = p["value"] if isinstance(p["value"], dict) else {}
+        if p["name"] == "disk-free":
+            mount = str(v.get("mounted_on") or "")
+            if mount.startswith(("/proc", "/sys", "/dev", "/run")):
+                continue
+            pct = _as_float(v.get("use_pct"))
+            if pct is None:
+                continue
+            rb = ("runbook-nanostore-disk-wal-backpressure.md" if engine == "nanostore"
+                  else "runbook-clickhouse-disk-oom-parts.md")
+            if pct >= 92:
+                add(f"disk.critical.{mount}", "critical", "disk",
+                    f"Filesystem {mount} is {pct:.0f}% full",
+                    f"filesystem={v.get('filesystem')} use_pct={pct:.0f}%",
+                    runbook=rb, host=host)
+            elif pct >= 80:
+                add(f"disk.warning.{mount}", "warning", "disk",
+                    f"Filesystem {mount} is {pct:.0f}% full",
+                    f"filesystem={v.get('filesystem')} use_pct={pct:.0f}%",
+                    runbook=rb, host=host)
+
+    # -- 4. PostgreSQL migrations & license --
+    for p in bundle.probes:
+        host = p.get("host", "")
+        v = p["value"] if isinstance(p["value"], dict) else {}
+        if p["name"] == "pg-migrations-failed" and v and v.get("version") is not None:
+            add("migrations.postgres_failed", "critical", "migrations",
+                f"PostgreSQL migration {v.get('version')} failed",
+                f"description={v.get('description')}", runbook="runbook-migrations-stuck.md", host=host)
+        elif p["name"] == "postgres:migrations" and (_as_int(v.get("failed")) or 0) > 0:
+            add("migrations.postgres_failed", "critical", "migrations",
+                f"PostgreSQL reports {v.get('failed')} failed migration(s)",
+                f"applied={v.get('applied')} head={v.get('head')} failed={v.get('failed')}",
+                runbook="runbook-migrations-stuck.md", host=host)
+        elif p["name"] == "pg-licensing-state":
+            state = str(v.get("state") or "").lower()
+            if state == "locked":
+                add("license.locked", "critical", "license",
+                    "License is at hard stop (locked)",
+                    f"locked_reason={v.get('locked_reason')} last_checked_at={v.get('last_checked_at')}",
+                    runbook="runbook-license-locked.md", host=host)
+            elif state == "grace_period":
+                add("license.grace_period", "warning", "license",
+                    "License is in grace period",
+                    f"grace_ends_at={v.get('grace_ends_at')} last_checked_at={v.get('last_checked_at')}",
+                    runbook="runbook-license-locked.md", host=host)
+
+    for rec in bundle.logs:
+        msg = rec.get("message") or ""
+        host = rec.get("host") or ""
+        low = msg.lower()
+        if "refusing to start" in low and "schema is behind" in low:
+            add("migrations.schema_behind", "critical", "migrations",
+                f"{rec.get('service')} refused to start because schema is behind",
+                msg[:240], runbook="runbook-migrations-stuck.md", host=host)
+        if "license clock or state moved backwards" in low or "license_witness" in low or "license witness" in low:
+            add("license.clock_or_witness", "critical", "license",
+                "License witness or clock-rollback error detected",
+                msg[:240], runbook="runbook-license-locked.md", host=host)
+
+    # -- 5. ClickHouse / Keeper / Vector diagnostics (ONLY when NOT pure nano/spool) --
+    if engine in ("clickhouse", "dual"):
+        _analyze_clickhouse_vector(bundle, add)
+
+    # -- 6. nano/spool diagnostics (when nano/spool or dual) --
+    if engine in ("nanostore", "dual"):
+        _analyze_nanostore(bundle, embedded_nanostore_payloads, add)
+
+    sev_rank = {"critical": 0, "warning": 1, "info": 2}
+    findings.sort(key=lambda x: (sev_rank.get(x["severity"], 9), x["host"], x["id"]))
+    counts = {s: sum(1 for f in findings if f["severity"] == s) for s in ("critical", "warning", "info")}
+    status = "critical" if counts["critical"] else ("degraded" if counts["warning"] else "healthy")
+    return {
+        "bundle": bundle.label,
+        "engine": engine,
+        "engine_label": eng["label"],
+        "engine_evidence": eng["evidence"],
+        "version": version,
+        "edition": edition,
+        "mode": mode,
+        "status": status,
+        "findings": findings,
+        "summary": counts,
+    }
+
+
+def _analyze_clickhouse_vector(bundle: Bundle, add) -> None:
+    """ClickHouse, Keeper and Vector diagnostics. Never called on pure nano/spool bundles."""
+    for p in bundle.probes:
+        pname = p["name"]
+        host = p.get("host", "")
+        v = p["value"] if isinstance(p["value"], dict) else {}
+        if pname == "vector-topology" and not p.get("ok"):
+            add("vector.api_unreachable", "critical", "vector",
+                "Vector API did not answer", str(v.get("error") or p.get("text") or "")[:200],
+                runbook="runbook-vector-crash-loop.md", host=host)
+        elif pname == "clickhouse" and not p.get("ok"):
+            add("clickhouse.unreachable", "critical", "clickhouse",
+                "ClickHouse is not running or unreachable", str(v.get("error") or "")[:200],
+                runbook="runbook-clickhouse-disk-oom-parts.md", host=host)
+        elif pname in ("clickhouse:errors-recent", "ch-errors") or pname.startswith(("clickhouse/", "ch-errors@")):
+            if "errors" not in pname:
+                continue
+            code = _as_int(v.get("code"))
+            if code in (241, 243, 252, 117, 202):
+                sev = "critical" if code in (241, 243, 252) else "warning"
+                add(f"clickhouse.code_{code}", sev, "clickhouse",
+                    f"ClickHouse error Code {code} ({v.get('name') or ''})",
+                    f"count={v.get('value')} last={v.get('last_error_time')} {str(v.get('last_error_message') or '')[:180]}",
+                    runbook="runbook-clickhouse-disk-oom-parts.md", host=host)
+        elif pname.startswith("ch-query-log-exceptions"):
+            code = _as_int(v.get("exception_code"))
+            if code in (241, 243, 252, 117, 202):
+                sev = "critical" if code in (241, 243, 252) else "warning"
+                add(f"clickhouse.code_{code}", sev, "clickhouse",
+                    f"ClickHouse query_log Code {code} ({v.get('error_name') or ''})",
+                    f"user={v.get('user')} queries={v.get('queries')}",
+                    runbook="runbook-clickhouse-disk-oom-parts.md", host=host)
+        elif pname.endswith(":replicas-readonly") and v and v.get("table"):
+            add("clickhouse.readonly_replica", "critical", "clickhouse",
+                f"ClickHouse replica is read-only ({v.get('database')}.{v.get('table')})",
+                f"replica={v.get('replica_name')} zk={v.get('zookeeper_path')}",
+                runbook="runbook-clickhouse-disk-oom-parts.md", host=host)
+        elif pname == "ha:keeper mntr" and (not p.get("ok") or "not serving requests" in (p.get("text") or "").lower()):
+            add("keeper.unhealthy", "critical", "keeper",
+                "ClickHouse Keeper is not healthy", (p.get("text") or "")[:200],
+                runbook="runbook-clickhouse-disk-oom-parts.md", host=host)
+    for rec in bundle.logs:
+        host = rec.get("host") or ""
+        msg = rec.get("message") or ""
+        if rec.get("service") == "vector" and "Configuration error" in msg:
+            add("vector.crash_loop", "critical", "vector",
+                "Vector configuration error", msg[:240],
+                runbook="runbook-vector-crash-loop.md", host=host)
+
+
+def _analyze_nanostore(bundle: Bundle, embedded_health: list, add) -> None:
+    """nano/spool diagnostics: ingest /health & /readyz & /stats & /metrics, search /health & /ready,
+    WAL/disk backpressure, compactor/manifest health, Tier-0 circuit breaker, Agent Lane, and nano/etch."""
+    payloads: list = []  # (host, source, dict)
+    metric_rows: list = []  # (host, dict)
+    for host, src, obj in embedded_health:
+        payloads.append((host, src, obj))
+
+    for p in bundle.probes:
+        pname = p["name"]
+        host = p.get("host", "")
+        v = p["value"] if isinstance(p["value"], dict) else {}
+        text = p.get("text") or ""
+
+        if pname.startswith(("nanostore:", "nanostore/", "nanostore-")):
+            if not p.get("ok") and not v.get("metric"):
+                # Failed section or live probe
+                low_name = pname.lower()
+                if "compactor" in low_name or "manifest" in low_name or "catalog" in low_name:
+                    rb, comp = "runbook-nanostore-compactor-manifest.md", "nano/spool-compactor"
+                elif "agentlane" in low_name or "agent-lane" in low_name:
+                    rb, comp = "runbook-nanostore-agentlane.md", "agent-lane"
+                elif "etch" in low_name or "forge" in low_name or "parser" in low_name:
+                    rb, comp = "runbook-nanostore-etch-parsers.md", "nano/etch"
+                else:
+                    rb, comp = "runbook-nanostore-disk-wal-backpressure.md", "nano/spool"
+                err_txt = str(v.get("error") or text)[:200]
+                if "stats" not in low_name or "401" not in err_txt:
+                    add(f"nanostore.probe_failed.{pname}", "warning", comp,
+                        f"nano/spool probe {pname} failed", err_txt, runbook=rb, host=host)
+            if v.get("metric"):
+                metric_rows.append((host, v))
+            elif v:
+                payloads.append((host, pname, v))
+
+    # Inspect all structured nano/spool JSON payloads (from nanostore.txt, nanostore/*.json, live probes)
+    for host, src, obj in payloads:
+        low_src = src.lower()
+        node = str(obj.get("container") or obj.get("node_id") or "")
+        src_tag = f"{src} ({node})" if node and node not in src else src
+
+        # --- Disk / WAL / Backpressure / Pause / Readiness ---
+        if _as_bool(obj.get("disk_emergency_paused")) is True:
+            add("nanostore.disk_emergency_paused", "critical", "nano/spool",
+                "nano/spool ingest paused by emergency disk watermark",
+                f"source={src_tag} disk_emergency_paused=true",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        if _as_bool(obj.get("wal_cap_exceeded")) is True:
+            add("nanostore.wal_cap_exceeded", "critical", "nano/spool",
+                "nano/spool WAL cap exceeded",
+                f"source={src_tag} wal_cap_exceeded=true",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        if _as_bool(obj.get("disk_backpressured")) is True:
+            add("nanostore.disk_backpressured", "warning", "nano/spool",
+                "nano/spool disk backpressure is active",
+                f"source={src_tag} disk_backpressured=true",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        if _as_bool(obj.get("ingestion_paused")) is True:
+            add("nanostore.ingestion_paused", "critical", "nano/spool",
+                "nano/spool ingestion is paused",
+                f"source={src_tag} ingestion_paused=true",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+
+        # Ingest /readyz or /health not ready
+        is_search_src = ("search" in low_src or "agentlane" in low_src or ":3002" in low_src
+                         or ":3003" in low_src or isinstance(obj.get("nano_ocsf"), dict))
+        ready_val = _as_bool(obj.get("ready"))
+        status_val = str(obj.get("status") or "").lower()
+        if not is_search_src and ("health" in low_src or "ready" in low_src):
+            if ready_val is False or (status_val and status_val not in ("ok", "ready", "healthy")):
+                add("nanostore.ingest_not_ready", "critical", "nano/spool",
+                    "nano/spool ingest node is not ready",
+                    f"source={src_tag} status={status_val or '?'} ready={ready_val}",
+                    runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+
+        # Search /health and /ready (nano_ocsf.pressure != normal)
+        ocsf = obj.get("nano_ocsf") if isinstance(obj.get("nano_ocsf"), dict) else {}
+        pressure = str(ocsf.get("pressure") or obj.get("pressure") or "").strip().lower()
+        if pressure and pressure != "normal":
+            sev = "critical" if pressure in ("critical", "emergency", "paused", "shedding", "high") else "warning"
+            segs = ocsf.get("segments", obj.get("segments"))
+            rows = ocsf.get("total_rows", obj.get("total_rows"))
+            gen = ocsf.get("generation", obj.get("generation"))
+            add("nanostore.search_pressure", sev, "nano/spool",
+                f"nano/spool search reports storage pressure: {pressure}",
+                f"source={src_tag} pressure={pressure} segments={segs} total_rows={rows} generation={gen}",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        if is_search_src and (ready_val is False or (status_val and status_val not in ("ok", "ready", "healthy"))):
+            add("nanostore.search_not_ready", "critical", "nano/spool",
+                "nano/spool search service is not ready",
+                f"source={src_tag} status={status_val or '?'} ready={ready_val}",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+
+        # WAL usage ratio and disk_used_pct from /stats
+        wal_bytes = _as_float(obj.get("wal_bytes"))
+        wal_max = _as_float(obj.get("wal_max_bytes") or obj.get("max_wal_bytes"))
+        if wal_bytes is not None and wal_max and wal_max > 0:
+            ratio = wal_bytes / wal_max
+            if ratio >= 1.0:
+                add("nanostore.wal_cap_exceeded", "critical", "nano/spool",
+                    "nano/spool WAL usage reached cap",
+                    f"source={src_tag} wal_bytes={int(wal_bytes)} wal_max_bytes={int(wal_max)} ({ratio * 100:.1f}%)",
+                    runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+            elif ratio >= 0.85:
+                add("nanostore.wal_high_usage", "warning", "nano/spool",
+                    f"nano/spool WAL usage is high ({ratio * 100:.0f}% of cap)",
+                    f"source={src_tag} wal_bytes={int(wal_bytes)} wal_max_bytes={int(wal_max)}",
+                    runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        disk_pct = _as_float(obj.get("disk_used_pct") or obj.get("disk_usage_pct"))
+        if disk_pct is not None:
+            if disk_pct >= 92:
+                add("nanostore.disk_high_water", "critical", "nano/spool",
+                    f"nano/spool data volume at {disk_pct:.1f}% (emergency watermark)",
+                    f"source={src_tag} disk_used_pct={disk_pct:.1f}%",
+                    runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+            elif disk_pct >= 80:
+                add("nanostore.disk_high_water", "warning", "nano/spool",
+                    f"nano/spool data volume at {disk_pct:.1f}% (high watermark)",
+                    f"source={src_tag} disk_used_pct={disk_pct:.1f}%",
+                    runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        flush_errs = _as_int(obj.get("flush_errors") or obj.get("wal_errors")) or 0
+        if flush_errs > 0:
+            add("nanostore.flush_errors", "warning", "nano/spool",
+                f"nano/spool recorded {flush_errs} WAL/segment flush error(s)",
+                f"source={src_tag} flush_errors={flush_errs}",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+
+        # --- Tier-0 circuit breaker ---
+        t0 = obj.get("tier0_breaker") if isinstance(obj.get("tier0_breaker"), dict) else {}
+        active_throttled = _as_int(t0.get("active_throttled_rules", obj.get("tier0_active_throttled_rules")))
+        suppressed = _as_int(t0.get("signals_suppressed_total", obj.get("tier0_signals_suppressed_total"))) or 0
+        max_per_min = _as_int(t0.get("max_signals_per_rule_per_min", obj.get("tier0_max_signals_per_rule_per_min")))
+        if active_throttled is not None and active_throttled > 0:
+            add("nanostore.tier0_breaker_active", "warning", "nano/spool-tier0",
+                f"Tier-0 circuit breaker is throttling {active_throttled} rule(s)",
+                f"source={src_tag} active_throttled_rules={active_throttled} "
+                f"signals_suppressed_total={suppressed} max_signals_per_rule_per_min={max_per_min}",
+                runbook="runbook-nanostore-tier0-breaker.md", host=host)
+        elif suppressed > 0:
+            add("nanostore.tier0_signals_suppressed", "info", "nano/spool-tier0",
+                f"Tier-0 circuit breaker previously suppressed {suppressed} signal(s)",
+                f"source={src_tag} active_throttled_rules=0 signals_suppressed_total={suppressed}",
+                runbook="runbook-nanostore-tier0-breaker.md", host=host)
+
+        # --- Compactor & Manifest health ---
+        if _as_bool(obj.get("manifest_ok")) is False or _as_bool(obj.get("manifest_corrupt")) is True \
+                or _as_bool(obj.get("checksum_mismatch")) is True:
+            add("nanostore.manifest_unhealthy", "critical", "nano/spool-compactor",
+                "nano/spool manifest health check failed",
+                f"source={src_tag} manifest_ok={obj.get('manifest_ok')} error={obj.get('manifest_error') or obj.get('error') or ''}",
+                runbook="runbook-nanostore-compactor-manifest.md", host=host)
+        comp_errs = _as_int(obj.get("compaction_errors")) or 0
+        gc_errs = _as_int(obj.get("gc_errors")) or 0
+        missing_segs = _as_int(obj.get("missing_segments")) or 0
+        if comp_errs > 0 or gc_errs > 0 or missing_segs > 0 \
+                or _as_bool(obj.get("object_store_ok")) is False or _as_bool(obj.get("cold_tier_ok")) is False \
+                or obj.get("leader_lock_error"):
+            sev = "critical" if (missing_segs > 0 or _as_bool(obj.get("object_store_ok")) is False
+                                 or _as_bool(obj.get("cold_tier_ok")) is False) else "warning"
+            add("nanostore.compactor_unhealthy", sev, "nano/spool-compactor",
+                "nano/spool compactor or object store reported errors",
+                f"source={src_tag} compaction_errors={comp_errs} gc_errors={gc_errs} "
+                f"missing_segments={missing_segs} object_store_ok={obj.get('object_store_ok')} "
+                f"leader_lock_error={obj.get('leader_lock_error') or ''}",
+                runbook="runbook-nanostore-compactor-manifest.md", host=host)
+        if ("compactor" in low_src or "manifest" in low_src) and _as_bool(obj.get("healthy")) is False:
+            add("nanostore.compactor_unhealthy", "critical", "nano/spool-compactor",
+                "nano/spool compactor reports unhealthy state",
+                f"source={src_tag} error={obj.get('error') or ''}",
+                runbook="runbook-nanostore-compactor-manifest.md", host=host)
+
+        # --- Agent Lane status ---
+        if obj.get("internal_cidrs_error"):
+            add("agentlane.internal_cidrs_error", "critical", "agent-lane",
+                "Agent Lane internal CIDRs configuration is invalid",
+                f"source={src_tag} internal_cidrs_error={obj.get('internal_cidrs_error')}",
+                runbook="runbook-nanostore-agentlane.md", host=host)
+        if _as_bool(obj.get("allowlist_required")) is True:
+            add("agentlane.allowlist_required", "warning", "agent-lane",
+                "Agent Lane requires an explicit internal CIDR allowlist",
+                f"source={src_tag} allowlist_required=true reconciled={obj.get('reconciled')}",
+                runbook="runbook-nanostore-agentlane.md", host=host)
+        if "reconciled" in obj and _as_bool(obj.get("reconciled")) is False:
+            add("agentlane.not_reconciled", "warning", "agent-lane",
+                "Agent Lane configuration is not reconciled",
+                f"source={src_tag} reconciled=false error={obj.get('internal_cidrs_error') or obj.get('error') or ''}",
+                runbook="runbook-nanostore-agentlane.md", host=host)
+
+        # --- nano/etch parser forge ---
+        parsers_loaded = _as_int(obj.get("parsers_loaded"))
+        if parsers_loaded == 0 and ("health" in low_src or "ready" in low_src or "parser" in low_src or "etch" in low_src):
+            add("nanostore.no_parsers_loaded", "critical", "nano/etch",
+                "nano/spool loaded zero nano/etch parsers",
+                f"source={src_tag} parsers_loaded=0",
+                runbook="runbook-nanostore-etch-parsers.md", host=host)
+        parser_errs = _as_int(obj.get("parser_reload_errors") or obj.get("etch_errors") or obj.get("parse_errors")) or 0
+        failed_parsers = obj.get("failed_parsers") or obj.get("quarantined_parsers")
+        if parser_errs > 0 or (isinstance(failed_parsers, list) and len(failed_parsers) > 0):
+            add("nanostore.etch_parser_error", "warning", "nano/etch",
+                "nano/etch parser compilation or hot-reload errors detected",
+                f"source={src_tag} errors={parser_errs} failed_parsers={failed_parsers}",
+                runbook="runbook-nanostore-etch-parsers.md", host=host)
+
+    # Secondary check: Prometheus metric rows (fallback when JSON payload did not report a signal)
+    for host, row in metric_rows:
+        _check_nanostore_metric_row(host, row, add)
+
+    # Corroborate / fallback from service logs (when metrics/JSON endpoints weren't collected)
+    for rec in bundle.logs:
+        host = rec.get("host") or ""
+        svc = rec.get("service") or ""
+        lvl = rec.get("level") or ""
+        msg = rec.get("message") or ""
+        low = msg.lower()
+        if lvl not in ("ERROR", "FATAL", "WARN"):
+            continue
+        if "disk_emergency_paused" in low or "emergency disk watermark" in low or "emergency pause" in low:
+            add("nanostore.disk_emergency_paused", "critical", "nano/spool",
+                "nano/spool emergency disk pause logged", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        elif "wal_cap_exceeded" in low or "wal cap exceeded" in low:
+            add("nanostore.wal_cap_exceeded", "critical", "nano/spool",
+                "nano/spool WAL cap exceeded logged", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+        elif "disk_backpressured" in low or "disk backpressure" in low:
+            add("nanostore.disk_backpressured", "warning", "nano/spool",
+                "nano/spool disk backpressure logged", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+
+        if any(k in low for k in ("manifest checksum", "manifest corrupt", "manifest write failed",
+                                  "compaction failed", "advisory lock", "putobject", "object store")):
+            if svc in ("nano-compactor", "nano-ingest", "search", "rustfs"):
+                add("nanostore.compactor_log_error", "warning", "nano/spool-compactor",
+                    f"nano/spool compactor/manifest error in {svc} logs", f"{svc}: {msg[:220]}",
+                    runbook="runbook-nanostore-compactor-manifest.md", host=host)
+
+        if "tier0_breaker" in low or "circuit breaker" in low or "tier-0 rule throttled" in low:
+            add("nanostore.tier0_breaker_active", "warning", "nano/spool-tier0",
+                "Tier-0 circuit breaker throttling logged", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-tier0-breaker.md", host=host)
+
+        if "internal_cidrs_error" in low or ("nano_agentlane_internal_cidrs" in low and ("invalid" in low or "error" in low)):
+            add("agentlane.internal_cidrs_error", "critical", "agent-lane",
+                "Agent Lane internal CIDRs error in logs", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-agentlane.md", host=host)
+        elif "allowlist_required" in low or ("agentlane" in low and "allowlist" in low and ("required" in low or "blocked" in low)):
+            add("agentlane.allowlist_required", "warning", "agent-lane",
+                "Agent Lane allowlist enforcement logged", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-agentlane.md", host=host)
+        elif "agentlane" in low and ("not reconciled" in low or "reconcil" in low and "fail" in low):
+            add("agentlane.not_reconciled", "warning", "agent-lane",
+                "Agent Lane reconciliation failure in logs", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-agentlane.md", host=host)
+
+        if any(k in low for k in ("ocsf-forge", "ocsf_forge", "nano/etch", "hot reload failed", "hot_reload failed",
+                                  "parser compile", "quarantined parser", "invalid parser", "failed to load parser")):
+            add("nanostore.etch_parser_error", "warning", "nano/etch",
+                "nano/etch parser or hot-reload issue in logs", f"{svc}: {msg[:220]}",
+                runbook="runbook-nanostore-etch-parsers.md", host=host)
+
+
+def _check_nanostore_metric_row(host: str, row: dict, add) -> None:
+    metric = str(row.get("metric") or "").lower()
+    val = _as_float(row.get("value"))
+    if val is None or val <= 0:
+        return
+    if "disk_emergency_paused" in metric:
+        add("nanostore.disk_emergency_paused", "critical", "nano/spool",
+            "nano/spool emergency disk pause metric is active", f"{metric}={val}",
+            runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+    elif "wal_cap_exceeded" in metric:
+        add("nanostore.wal_cap_exceeded", "critical", "nano/spool",
+            "nano/spool WAL cap exceeded metric is active", f"{metric}={val}",
+            runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+    elif "disk_backpressured" in metric:
+        add("nanostore.disk_backpressured", "warning", "nano/spool",
+            "nano/spool disk backpressure metric is active", f"{metric}={val}",
+            runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+    elif "ingestion_paused" in metric:
+        add("nanostore.ingestion_paused", "critical", "nano/spool",
+            "nano/spool ingestion paused metric is active", f"{metric}={val}",
+            runbook="runbook-nanostore-disk-wal-backpressure.md", host=host)
+    elif "tier0" in metric and "throttled" in metric:
+        add("nanostore.tier0_breaker_active", "warning", "nano/spool-tier0",
+            "Tier-0 circuit breaker throttling metric is active", f"{metric}={val}",
+            runbook="runbook-nanostore-tier0-breaker.md", host=host)
+    elif ("compaction_errors" in metric or "manifest_errors" in metric):
+        add("nanostore.compactor_unhealthy", "warning", "nano/spool-compactor",
+            f"nano/spool compactor/manifest error counter is non-zero ({metric}={val})",
+            f"{metric}={val}", runbook="runbook-nanostore-compactor-manifest.md", host=host)
+    elif ("parser_reload_errors" in metric or "etch_errors" in metric):
+        add("nanostore.etch_parser_error", "warning", "nano/etch",
+            f"nano/etch parser error counter is non-zero ({metric}={val})",
+            f"{metric}={val}", runbook="runbook-nanostore-etch-parsers.md", host=host)
+
+
+def format_diagnosis(report: dict) -> str:
+    lines = [
+        f"Bundle: {report['bundle']}",
+        f"Storage engine: {report['engine_label']} ({report['engine']})",
+    ]
+    meta = [f"{k}={report[k]}" for k in ("version", "edition", "mode") if report.get(k)]
+    if meta:
+        lines.append("Release: " + ", ".join(meta))
+    if report.get("engine_evidence"):
+        lines.append("Engine markers: " + ", ".join(report["engine_evidence"][:6]))
+    s = report["summary"]
+    lines.append(f"Status: {report['status']} (critical={s['critical']}, warning={s['warning']}, info={s['info']})")
+    if not report["findings"]:
+        lines.append("Findings: none")
+    else:
+        lines.append("Findings:")
+        for f in report["findings"]:
+            host_pfx = f"[{f['host']}] " if f.get("host") else ""
+            rb = f" -> {f['runbook']}" if f.get("runbook") else ""
+            lines.append(f"  [{f['severity'].upper():<8}] {host_pfx}{f['id']}: {f['title']}{rb}")
+            if f.get("detail"):
+                lines.append(f"             {f['detail']}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_diagnose(args) -> int:
+    for p in args.bundles:
+        if not os.path.exists(p):
+            die(f"{p} does not exist")
+    reports = []
+    for path in args.bundles:
+        try:
+            b = Bundle.from_path(path)
+        except BundleError as err:
+            die(f"{path}: {err}")
+        reports.append(analyze_bundle(b))
+    if args.json:
+        print(json.dumps(reports[0] if len(reports) == 1 else reports, indent=2))
+    else:
+        for i, r in enumerate(reports):
+            if i:
+                print()
+            sys.stdout.write(format_diagnosis(r))
+    if args.fail_on == "critical" and any(r["summary"]["critical"] > 0 for r in reports):
+        return 1
+    if args.fail_on == "warning" and any(r["summary"]["critical"] + r["summary"]["warning"] > 0 for r in reports):
+        return 1
+    return 0
 
 
 # ------------------------------------------------------------------------------------------------
@@ -2001,9 +3290,10 @@ def free_port() -> int:
 STARTER_QUERIES = """\
 Starter queries (support query "<sql>"; the full playbook is in the nano-support-investigate skill):
 
-  -- What is in it
+  -- What is in it (including detected storage engine)
   SELECT key, value FROM facts WHERE key IN ('manifest.version', 'manifest.edition', 'manifest.mode',
-         'manifest.created_utc', 'manifest.since_seconds') OR key LIKE 'manifest.note%'
+         'storage.engine', 'storage.engine_label', 'manifest.created_utc', 'manifest.since_seconds')
+         OR key LIKE 'manifest.note%'
   -- Restarts and OOM kills
   SELECT host, value.container AS container, value.restarts AS restarts, value.oom_killed AS oom,
          value.exit_code AS exit FROM probes WHERE name = 'containers' ORDER BY restarts DESC
@@ -2020,6 +3310,19 @@ Starter queries (support query "<sql>"; the full playbook is in the nano-support
          FROM probes WHERE name LIKE 'clickhouse%errors-recent' OR name = 'ch-errors' ORDER BY last DESC
 """
 
+NANOSTORE_STARTER_QUERIES = """\
+Starter queries for nano/spool (support query --recipe <name>; run `support recipes` for the full list):
+
+  support query --recipe overview
+  support query --recipe nanostore-health
+  support query --recipe nanostore-backpressure
+  support query --recipe nanostore-compactor
+  support query --recipe nanostore-tier0-breaker
+  support query --recipe nanostore-agentlane
+  support query --recipe nanostore-etch-parsers
+  support query --recipe first-errors
+"""
+
 
 def cmd_load(args) -> int:
     for p in args.bundles:
@@ -2031,11 +3334,13 @@ def cmd_load(args) -> int:
         for t in ("logs", "k8s_events", "facts", "probes"):
             ch.sql(f"TRUNCATE TABLE {CH_DB}.{t}")
         ch.state["bundles"] = []
+    engines = set()
     for path in args.bundles:
         try:
             b = Bundle.from_path(path)
         except BundleError as err:
             die(f"{path}: {err}")
+        engines.add(b.engine_info.get("engine", "unknown"))
         if b.label in ch.state.get("bundles", []):
             for t in ("logs", "k8s_events", "facts", "probes"):
                 ch.sql(f"ALTER TABLE {CH_DB}.{t} DELETE WHERE bundle = {{bundle:String}} SETTINGS mutations_sync = 1",
@@ -2046,12 +3351,12 @@ def cmd_load(args) -> int:
             ch.state["bundles"].append(b.label)
         ch.save()
         print(f"Loaded {b.label}: {n['logs']} log lines, {n['k8s_events']} k8s events, {n['facts']} facts, "
-              f"{n['probes']} probe rows.")
+              f"{n['probes']} probe rows (storage: {b.engine_info['label']}).")
         for note in b.notes[:10]:
             print(f"  note: {note}")
     print(f"\nClickHouse on 127.0.0.1:{ch.state['port']} (database {CH_DB}, user {CH_USER}, "
           f"password in {ch.pw_path}). Remove it with: support down\n")
-    print(STARTER_QUERIES)
+    print(NANOSTORE_STARTER_QUERIES if engines == {"nanostore"} else STARTER_QUERIES)
     return 0
 
 
@@ -2230,6 +3535,13 @@ def main(argv=None) -> int:
     p.add_argument("--install-dir")
     p.add_argument("--since", type=parse_since, default=parse_since("24h"))
     p.set_defaults(fn=cmd_probe_internal)
+
+    d = sub.add_parser("diagnose", help="detect storage engine and diagnose bundles without Docker")
+    d.add_argument("bundles", nargs="+")
+    d.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    d.add_argument("--fail-on", choices=("warning", "critical"),
+                   help="exit 1 if any finding meets or exceeds this severity")
+    d.set_defaults(fn=cmd_diagnose)
 
     l = sub.add_parser("load", help="load bundles into a throwaway local ClickHouse")
     l.add_argument("bundles", nargs="+")

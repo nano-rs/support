@@ -53,12 +53,18 @@ A bundle has two parts. Both are redacted the same way.
   similar), only warning and error lines are kept, with event fragments
   removed. In nano's own service logs, quoted SQL values and search text in
   web addresses are removed.
-- ClickHouse system information: errors by code, parts, merges, mutations,
-  disks, memory settings, and query totals by hour, user, kind and error code.
+- `nano/spool` summaries (`nano/spool` installs): ingest `/health`, `/readyz`,
+  `/stats` and filtered operational `/metrics` (WAL and disk backpressure
+  flags, segment/row totals, Tier-0 circuit breaker counts, `nano/etch` parser
+  counts), search `nano_ocsf` status, Agent Lane reconciliation state, and
+  aggregate segment counts from `nanostore_segments`.
+- ClickHouse system information (ClickHouse installs): errors by code, parts,
+  merges, mutations, disks, memory settings, and query totals by hour, user,
+  kind and error code.
 - PostgreSQL summaries: migration state, connection counts, waiting locks,
   dead rows per table, database size, the cached license state.
-- Vector metrics: errors, discards, buffer sizes, throughput, and the names
-  of its components.
+- Vector metrics (ClickHouse installs): errors, discards, buffer sizes,
+  throughput, and the names of its components.
 - Configuration setting **names**, and the values of settings that are not
   secret (for example `NANO_VERSION=2.0.34`). Secret values show as
   `[REDACTED]`.

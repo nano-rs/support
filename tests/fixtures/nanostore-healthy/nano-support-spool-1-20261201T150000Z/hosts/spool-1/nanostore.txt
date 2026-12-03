@@ -1,0 +1,30 @@
+## health
+{"status": "ok", "ready": true, "ingestion_paused": false, "disk_backpressured": false, "disk_emergency_paused": false, "wal_cap_exceeded": false, "parsers_loaded": 69, "hot_reload_gen": 26, "tier0_breaker": {"active_throttled_rules": 0, "signals_suppressed_total": 0, "max_signals_per_rule_per_min": 600}}
+
+## readyz
+{"status": "ready", "ready": true, "ingestion_paused": false, "disk_backpressured": false, "disk_emergency_paused": false, "wal_cap_exceeded": false, "parsers_loaded": 69}
+
+## stats
+{"wal_bytes": 4194304, "wal_max_bytes": 2147483648, "disk_used_pct": 42.1, "segments": 108, "total_rows": 684485, "manifest_ok": true, "compaction_errors": 0, "gc_errors": 0, "flush_errors": 0, "parser_reload_errors": 0}
+
+## metrics
+# TYPE nanostore_wal_bytes gauge
+nanostore_wal_bytes 4194304
+nanostore_disk_backpressured 0
+nanostore_disk_emergency_paused 0
+nanostore_wal_cap_exceeded 0
+nanostore_ingestion_paused 0
+nanostore_tier0_active_throttled_rules 0
+nanostore_parsers_loaded 69
+
+## search-health
+{"status": "ok", "nano_ocsf": {"segments": 108, "total_rows": 684485, "generation": 411028, "pressure": "normal"}}
+
+## search-ready
+{"ready": true, "nano_ocsf": {"segments": 108, "total_rows": 684485, "generation": 411028, "pressure": "normal"}}
+
+## agentlane
+{"enabled": true, "reconciled": true, "allowlist_required": false, "internal_cidrs_error": null}
+
+## parsers
+{"parsers_loaded": 69, "hot_reload_gen": 26, "failed_parsers": []}

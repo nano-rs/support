@@ -1,0 +1,8 @@
+{
+  "host": "spool-data-1",
+  "hostname": "spool-data-1",
+  "mode": "role-split",
+  "roles": "compactor,objectstore,postgres",
+  "version": "2.5.0-rc.1",
+  "edition": "enterprise"
+}

@@ -1,0 +1,7 @@
+## df -hT
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/nvme0n1p1 ext4  500G  190G  310G  38% /var/lib/nanostore
+
+## data directories (is each its own mount?)
+what	path	is_mountpoint	mount_target	source	fstype	used	free
+NANO_OCSF_DATA_DIR	/var/lib/nanostore	yes	/var/lib/nanostore	/dev/nvme0n1p1	ext4	190.0G	310.0G

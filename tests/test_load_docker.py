@@ -16,7 +16,15 @@ import sys
 import tempfile
 import unittest
 
-from helpers import FIXTURE, ROOT, support
+from helpers import (
+    FIXTURE,
+    FIXTURE_SPOOL_AGENTLANE,
+    FIXTURE_SPOOL_DEGRADED,
+    FIXTURE_SPOOL_HEALTHY,
+    FIXTURE_SPOOL_MULTIVM,
+    ROOT,
+    support,
+)
 
 CLI = os.path.join(ROOT, "bin", "support")
 
@@ -27,7 +35,8 @@ class LoadTests(unittest.TestCase):
     def setUpClass(cls):
         cls.state = tempfile.mkdtemp(prefix="support-state-")
         cls.env = {**os.environ, "SUPPORT_STATE_DIR": cls.state}
-        p = cls.run_cli("load", FIXTURE)
+        p = cls.run_cli("load", FIXTURE, FIXTURE_SPOOL_HEALTHY, FIXTURE_SPOOL_DEGRADED,
+                        FIXTURE_SPOOL_AGENTLANE, FIXTURE_SPOOL_MULTIVM)
         if p.returncode != 0:
             raise RuntimeError(p.stdout + p.stderr)
         cls.load_out = p.stdout
@@ -86,6 +95,30 @@ class LoadTests(unittest.TestCase):
         self.assertIn("API key was rejected", self.q("--recipe", "ai-provider"))
         self.assertIn("ocsf_logs_local", self.q("--recipe", "too-many-parts"))
         self.assertIn("nano-clickhouse", self.q("--recipe", "restarts-oom"))
+        # nano/spool recipe findings across the 4 synthetic nano/spool fixtures
+        overview = self.q("--recipe", "overview")
+        self.assertIn("nano/spool", overview)
+        self.assertIn("2.5.0-rc.1", overview)
+        spool_health = self.q("--recipe", "nanostore-health")
+        self.assertIn("nanostore-healthy", spool_health)
+        self.assertIn("critical", spool_health)
+        bp = self.q("--recipe", "nanostore-backpressure")
+        self.assertIn("wal_cap=true", bp)
+        self.assertIn("emergency=true", bp)
+        t0 = self.q("--recipe", "nanostore-tier0-breaker")
+        self.assertIn("active_throttled_rules=3", t0)
+        self.assertIn("signals_suppressed_total=1420", t0)
+        al = self.q("--recipe", "nanostore-agentlane")
+        self.assertIn("not-a-cidr", al)
+        self.assertIn("allowlist_required=true", al)
+        self.assertIn("reconciled=false", al)
+        comp = self.q("--recipe", "nanostore-compactor")
+        self.assertIn("manifest checksum", comp)
+        self.assertIn("nano-ocsf-compactor", comp)
+        etch = self.q("--recipe", "nanostore-etch-parsers")
+        self.assertIn("custom_firewall_v2", etch)
+        metrics = self.q("--recipe", "nanostore-metrics")
+        self.assertIn("nanostore_wal_bytes", metrics)
 
     def test_reload_with_quote_and_backslash_in_name_replaces_rows(self):
         d = tempfile.mkdtemp()

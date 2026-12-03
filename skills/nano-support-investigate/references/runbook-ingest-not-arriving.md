@@ -1,9 +1,23 @@
 # Runbook: events are not arriving
 
-Events go from a sender to Vector (nano's ingest service), then to
-ClickHouse. "Not arriving" means one of three things: the sender is refused,
-Vector accepts but can't deliver, or events arrive but don't look like what
-the operator searches for.
+Check the storage engine first (`support query --recipe overview` or
+`support diagnose`):
+
+- On **`nano/spool`** installs (`storage.engine = nanostore`), events go from
+  the sender through `lb` (HTTP/HEC/OTLP :18080, syslog :514, Vector v2 mTLS
+  :6000) directly into `nano-ocsf-poc` (single-VM) or `nano-ocsf-ingest-*`
+  (multi-VM). There is no Vector or ClickHouse. Start with
+  `support query --recipe nanostore-health`,
+  `support query --recipe nanostore-backpressure` and
+  `support query --recipe nanostore-etch-parsers`, then follow
+  [runbook-nanostore-disk-wal-backpressure.md](runbook-nanostore-disk-wal-backpressure.md)
+  or [runbook-nanostore-etch-parsers.md](runbook-nanostore-etch-parsers.md).
+- On **ClickHouse** installs (`storage.engine = clickhouse`), events go from a
+  sender to Vector (nano's ingest service), then to ClickHouse.
+
+"Not arriving" means one of three things: the sender is refused, ingest accepts
+but can't flush or deliver, or events arrive but don't look like what the
+operator searches for.
 
 ## Symptoms
 

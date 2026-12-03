@@ -148,6 +148,20 @@ class PinnedDownloadTests(unittest.TestCase):
             support.download_bundle_tool("9.9.9", d, fetch=lambda u: called.append(u) or b"")
         self.assertEqual(called, [])
 
+    def test_prerelease_version_syntax_accepted_and_sorted(self):
+        # 2.5.0-rc.1 is syntactically valid (refused only because no pinned SHA-256, never 'not a release version').
+        called = []
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError) as ctx:
+                support.download_bundle_tool("2.5.0-rc.1", d, fetch=lambda u: called.append(u) or b"")
+        self.assertEqual(called, [])
+        self.assertIn("no pinned SHA-256", str(ctx.exception))
+        ordered = sorted(["2.5.0", "2.5.0-rc.10", "2.5.0-rc.2", "2.5.0-rc.1", "2.0.34"], key=support.parse_version)
+        self.assertEqual(ordered, ["2.0.34", "2.5.0-rc.1", "2.5.0-rc.2", "2.5.0-rc.10", "2.5.0"])
+        for bad in ("2.5", "2.5.0;id", "../2.5.0", "2.5.0-rc.1/extra"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                support.parse_version(bad)
+
     def test_hash_mismatch_is_not_written(self):
         with tempfile.TemporaryDirectory() as d:
             with self.assertRaises(ValueError):
@@ -372,13 +386,19 @@ class KubeSecretSeedTests(unittest.TestCase):
         red = nano_tool().Redactor()
         src = open(support.__file__ if hasattr(support, "__file__") else "bin/support").read()
         names = set(_re.findall(r'self\.keep\(f?"([a-z0-9-]+)', src)) | {n for n, _ in support.ch_probe_queries(60)} \
-            | {n for n, _ in support.PG_PROBE_QUERIES}
+            | {n for n, _ in support.PG_PROBE_QUERIES} | {n for n, _ in support.NANOSTORE_PG_PROBE_QUERIES}
         self.assertIn("redaction-seed", names)
+        self.assertIn("nanostore-health", names)
         for n in sorted(names):
             line = f'  "{n}": {{'
             self.assertEqual(red(line), line, n)
         for key in ("values_added", "restarts", "oom_killed", "exit_code", "last_error_message", "latest_fail_reason",
-                    "component_id", "state", "valid", "locked_reason", "grace_ends_at", "detail", "url"):
+                    "component_id", "state", "valid", "locked_reason", "grace_ends_at", "detail", "url",
+                    "engine", "label", "evidence", "ready", "ingestion_paused", "disk_backpressured",
+                    "disk_emergency_paused", "wal_cap_exceeded", "parsers_loaded", "hot_reload_gen",
+                    "tier0_active_throttled_rules", "tier0_signals_suppressed_total", "pressure",
+                    "segments", "total_rows", "generation", "allowlist_required", "internal_cidrs_error",
+                    "reconciled", "manifest_ok", "compaction_errors", "segment_count"):
             line = f'     "{key}": 1,'
             self.assertEqual(red(line), line, key)
 

@@ -1,0 +1,61 @@
+{
+ "tool": "support",
+ "tool_version": "0.1.0",
+ "kind": "probes",
+ "collected_utc": "2026-12-01T15:00:05Z",
+ "host": "spool-al-1",
+ "since_seconds": 86400,
+ "redactions": 1,
+ "contains_event_data": false,
+ "storage_engine": "nanostore",
+ "probes": {
+  "storage-engine": {
+   "ok": true,
+   "rows": [
+    {
+     "engine": "nanostore",
+     "label": "nano/spool",
+     "evidence": "env:NANO_STORAGE_ENGINE=nanostore"
+    }
+   ]
+  },
+  "containers": {
+   "ok": true,
+   "rows": [
+    {
+     "container": "nano-ocsf-poc",
+     "service": "nano-ocsf-poc",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    },
+    {
+     "container": "nanosiem-api",
+     "service": "nanosiem-api",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    }
+   ]
+  },
+  "disk-free": {
+   "ok": true,
+   "rows": [
+    {
+     "filesystem": "/dev/nvme0n1p1",
+     "size": 536870912000,
+     "used": 204010946560,
+     "available": 332859965440,
+     "use_pct": 38,
+     "mounted_on": "/var/lib/nanostore"
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,8 @@
+## ingest-1 health
+{"container": "nano-ocsf-ingest-1", "status": "ok", "ready": true, "ingestion_paused": false, "disk_backpressured": false, "disk_emergency_paused": false, "wal_cap_exceeded": false, "parsers_loaded": 69, "hot_reload_gen": 26, "tier0_breaker": {"active_throttled_rules": 0, "signals_suppressed_total": 0, "max_signals_per_rule_per_min": 600}}
+
+## ingest-2 stats
+{"container": "nano-ocsf-ingest-2", "wal_bytes": 1954545664, "wal_max_bytes": 2147483648, "disk_used_pct": 54.0, "flush_errors": 3}
+
+## search-health
+{"status": "ok", "nano_ocsf": {"segments": 980, "total_rows": 5400000, "generation": 510200, "pressure": "normal"}}

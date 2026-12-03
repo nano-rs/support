@@ -1,13 +1,13 @@
 ---
 name: nano-support-collect
-description: Collect a redacted diagnostics bundle from a nano SIEM install (Docker Compose single node, Compose role split, or Kubernetes with Helm) for troubleshooting or for nano support, with a preview and the operator's consent before anything is written. Wraps nano's own `scripts/nano support-bundle` and adds optional read-only live probes (health endpoints, migration state, Vector restarts and topology, ClickHouse parts, merges, mutations, errors and query_log totals with no query text, PostgreSQL pg_stat summaries, disk and memory). Use when asked to "collect a support bundle", "gather diagnostics", "get logs from nano", "prepare something for nano support", or before investigating any nano problem.
+description: Collect a redacted diagnostics bundle from a nano SIEM install (nano/spool single-VM or multi-VM, ClickHouse Docker Compose single node or role split, or Kubernetes with Helm) for troubleshooting or for nano support, with a preview and the operator's consent before anything is written. Wraps nano's own `scripts/nano support-bundle` and adds optional read-only live probes that adapt to the storage engine (nano/spool ingest/search/stats/metrics/catalog or Vector/ClickHouse, plus health endpoints, migrations, PostgreSQL pg_stat summaries, disk and memory). Use when asked to "collect a support bundle", "gather diagnostics", "get logs from nano", "prepare something for nano support", or before investigating any nano problem.
 license: AGPL-3.0-or-later
-compatibility: Runs on the nano host (Compose), on a workstation with key-based ssh to it, or on a machine with kubectl and helm access to the release's namespace. Needs python3 (3.9+). The install must ship scripts/nano-support-bundle (nano 2.0.25 and later).
+compatibility: Runs on the nano host (Compose), on a workstation with key-based ssh to it, or on a machine with kubectl and helm access to the release's namespace. Needs python3 (3.9+). The install must ship scripts/nano-support-bundle (nano 2.0.25 and later, including nano/spool 2.5.0-rc.1+).
 metadata:
   author: nano-rs
-  version: "0.1"
+  version: "0.2"
   product: nano
-  tested-with: nano 2.0.34 open edition, Docker Compose single node
+  tested-with: nano 2.0.34 (ClickHouse) and nano 2.5.0-rc.1 (nano/spool), Docker Compose single-VM and multi-VM
   docs: https://nano.rs/docs/support/
 ---
 

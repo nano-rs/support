@@ -1,0 +1,25 @@
+{
+  "tool": "nano support-bundle",
+  "tool_version": "1",
+  "created_utc": "2026-12-01T15:00:00Z",
+  "mode": "Compose single node",
+  "since_seconds": 86400,
+  "max_log_mb": 20,
+  "redactions": 18,
+  "contains_event_data": false,
+  "install_id": "inst_01jspoolexample000000000",
+  "version": "2.5.0-rc.1",
+  "edition": "enterprise",
+  "storage_backend": "nanostore",
+  "inventory": null,
+  "hosts": [
+    {
+      "name": "spool-1",
+      "local": true,
+      "ok": true,
+      "notes": []
+    }
+  ],
+  "notes": [],
+  "files": []
+}

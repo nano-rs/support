@@ -1,0 +1,188 @@
+{
+ "tool": "support",
+ "tool_version": "0.1.0",
+ "kind": "probes",
+ "collected_utc": "2026-12-01T15:00:05Z",
+ "host": "spool-1",
+ "since_seconds": 86400,
+ "redactions": 2,
+ "contains_event_data": false,
+ "storage_engine": "nanostore",
+ "probes": {
+  "storage-engine": {
+   "ok": true,
+   "rows": [
+    {
+     "engine": "nanostore",
+     "label": "nano/spool",
+     "evidence": "env:NANO_STORAGE_ENGINE=nanostore, container:nano-ocsf-poc"
+    }
+   ]
+  },
+  "containers": {
+   "ok": true,
+   "rows": [
+    {
+     "container": "nano-ocsf-poc",
+     "service": "nano-ocsf-poc",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    },
+    {
+     "container": "nanosiem-search",
+     "service": "nanosiem-search",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    },
+    {
+     "container": "nanosiem-api",
+     "service": "nanosiem-api",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    },
+    {
+     "container": "nanosiem-jobs",
+     "service": "nanosiem-jobs",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    },
+    {
+     "container": "nanosiem-migrator",
+     "service": "nanosiem-migrator",
+     "state": "exited",
+     "status": "Exited (0) 2 days ago",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": ""
+    }
+   ]
+  },
+  "health": {
+   "ok": true,
+   "rows": [
+    {
+     "service": "nano-api",
+     "url": "http://127.0.0.1:3000/health",
+     "ok": true,
+     "detail": "{\"status\":\"ok\"}"
+    },
+    {
+     "service": "nano-search",
+     "url": "http://127.0.0.1:3002/health",
+     "ok": true,
+     "detail": "{\"status\": \"ok\", \"nano_ocsf\": {\"segments\": 108, \"total_rows\": 684485, \"generation\": 411028, \"pressure\": \"normal\"}}"
+    },
+    {
+     "service": "nano-jobs",
+     "url": "http://127.0.0.1:3001/health",
+     "ok": true,
+     "detail": "ok"
+    },
+    {
+     "service": "nano-ocsf-poc",
+     "url": "http://127.0.0.1:18080/health",
+     "ok": true,
+     "detail": "{\"status\": \"ok\", \"ready\": true, \"ingestion_paused\": false, \"disk_backpressured\": false, \"disk_emergency_paused\": false, \"wal_cap_exceeded\": false, \"parsers_loaded\": 69, \"hot_reload_gen\": 26, \"tier0_breaker\": {\"active_throttled_rules\": 0, \"signals_suppressed_total\": 0, \"max_signals_per_rule_per_min\": 600}}"
+    },
+    {
+     "service": "nano-ocsf-poc",
+     "url": "http://127.0.0.1:18080/readyz",
+     "ok": true,
+     "detail": "{\"status\": \"ready\", \"ready\": true, \"ingestion_paused\": false, \"disk_backpressured\": false, \"disk_emergency_paused\": false, \"wal_cap_exceeded\": false, \"parsers_loaded\": 69}"
+    }
+   ]
+  },
+  "nanostore-health": {
+   "ok": true,
+   "rows": [
+    {
+     "status": "ok",
+     "ready": true,
+     "ingestion_paused": false,
+     "disk_backpressured": false,
+     "disk_emergency_paused": false,
+     "wal_cap_exceeded": false,
+     "parsers_loaded": 69,
+     "hot_reload_gen": 26,
+     "tier0_breaker": {
+      "active_throttled_rules": 0,
+      "signals_suppressed_total": 0,
+      "max_signals_per_rule_per_min": 600
+     },
+     "container": "nano-ocsf-poc",
+     "url": "http://127.0.0.1:18080/health",
+     "tier0_active_throttled_rules": 0,
+     "tier0_signals_suppressed_total": 0,
+     "tier0_max_signals_per_rule_per_min": 600
+    }
+   ]
+  },
+  "nanostore-search-health": {
+   "ok": true,
+   "rows": [
+    {
+     "status": "ok",
+     "nano_ocsf": {
+      "segments": 108,
+      "total_rows": 684485,
+      "generation": 411028,
+      "pressure": "normal"
+     },
+     "container": "nanosiem-search",
+     "url": "http://127.0.0.1:3002/health",
+     "segments": 108,
+     "total_rows": 684485,
+     "generation": 411028,
+     "pressure": "normal"
+    }
+   ]
+  },
+  "pg-migrations-failed": {
+   "ok": true,
+   "rows": []
+  },
+  "pg-licensing-state": {
+   "ok": true,
+   "rows": [
+    {
+     "state": "active",
+     "valid": true,
+     "tier": "enterprise",
+     "locked_reason": null,
+     "grace_ends_at": null,
+     "last_checked_at": "2026-12-01 14:55:00+00"
+    }
+   ]
+  },
+  "disk-free": {
+   "ok": true,
+   "rows": [
+    {
+     "filesystem": "/dev/nvme0n1p1",
+     "size": 536870912000,
+     "used": 225485783040,
+     "available": 311385128960,
+     "use_pct": 42,
+     "mounted_on": "/var/lib/nanostore"
+    }
+   ]
+  }
+ }
+}

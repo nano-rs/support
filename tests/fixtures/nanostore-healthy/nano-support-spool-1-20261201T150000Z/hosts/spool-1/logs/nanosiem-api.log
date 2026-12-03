@@ -1,0 +1,1 @@
+2026-12-01T14:02:02.123456789Z 2026-12-01T14:02:02.123456Z  INFO service{service.name="nanosiem-api" deployment_id= version="2.5.0-rc.1"}: nanosiem_api: Starting NanoSIEM API server storage_backend=nanostore
