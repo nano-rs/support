@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 
 from helpers import (
@@ -203,10 +205,13 @@ class FixtureDiagnosisTests(unittest.TestCase):
         ids = {f["id"] for f in report["findings"]}
         self.assertIn("nanostore.manifest_unhealthy", ids)
         self.assertIn("nanostore.compactor_unhealthy", ids)
+        self.assertIn("nanostore.l0_segment_backlog", ids)
         self.assertIn("nanostore.wal_high_usage", ids)
         self.assertIn("containers.unhealthy.nano-ocsf-compactor", ids)
         self.assertIn("containers.unhealthy.rustfs", ids)
         self.assertFalse(any(f["component"] in ("clickhouse", "vector", "keeper") for f in report["findings"]))
+        pg_segs = [p["value"] for p in b.probes if p["name"] == "nanostore-pg-segments"]
+        self.assertTrue(pg_segs and "compaction_level" in pg_segs[0] and "bytes" in pg_segs[0])
 
     def test_standalone_nanostore_json_files(self):
         """A bundle with nanostore/*.json files parses identically to nanostore.txt sections."""
@@ -283,7 +288,10 @@ SPOOL_DOCKER_STUB = textwrap.dedent(r'''
             if "to_regclass" in joined:
                 print("present\nt\n(1 row)")
             elif "nanostore_segments" in joined:
-                print("level\tsegment_count\ttotal_rows\ttotal_bytes\n0\t12\t50000\t1048576\n(1 row)")
+                if "compaction_level" not in joined or "sum(bytes)" not in joined:
+                    print("ERROR: column does not exist", file=sys.stderr)
+                    sys.exit(1)
+                print("compaction_level\tsegment_count\ttotal_rows\tbytes\n0\t12\t50000\t1048576\n(1 row)")
             else:
                 print("version\tdescription\tsuccess\n420\tx\tt\n(1 row)")
             sys.exit(0)
@@ -392,6 +400,391 @@ class SpoolLiveProberTests(unittest.TestCase):
         self.assertIn("nanostore-health", kp.out)
         self.assertIn("nanostore-search-health", kp.out)
         self.assertFalse(any(k.startswith(("ch-", "vector-")) for k in kp.out), list(kp.out))
+
+    def test_kube_prober_probes_single_vm_nanostore_sidecars_with_explicit_container(self):
+        """P1-B2: single-VM Helm pod nanostore-single-0 runs ingest, search and agentlane as sidecars."""
+        sb = nano_tool()
+        kp = support.KubeProber(sb, argparse.Namespace(context=None, namespace="nano", since=3600), sb.Redactor())
+        pods_json = json.dumps({"items": [
+            {"metadata": {"name": "nanostore-single-0"}, "status": {"phase": "Running", "containerStatuses": []},
+             "spec": {"containers": [
+                 {"name": "api", "image": "ghcr.io/nano-rs/nano-api:2.5.0-rc.1"},
+                 {"name": "nanostore", "image": "ghcr.io/nano-rs/nano-ocsf:2.5.0-rc.1"},
+                 {"name": "search", "image": "ghcr.io/nano-rs/nano-search:2.5.0-rc.1"},
+                 {"name": "agentlane", "image": "ghcr.io/nano-rs/nano-search:2.5.0-rc.1"},
+             ]}},
+        ]})
+        exec_calls = []
+
+        def fake_run(cmd, timeout=0, input_text=None):
+            joined = " ".join(cmd)
+            if "get pods" in joined:
+                return 0, pods_json, ""
+            if "exec" in cmd:
+                c_idx = cmd.index("-c")
+                pod_name = cmd[c_idx - 1]
+                container = cmd[c_idx + 1]
+                exec_calls.append((pod_name, container, cmd[-3], cmd[-2], cmd[-1]))
+                port, path = cmd[-3], cmd[-2]
+                if port == "18080" and path == "/readyz":
+                    # HTTP 503 degraded JSON body must be preserved intact.
+                    return 0, (
+                        '{"status":"degraded","ready":false,"disk_backpressured":true,'
+                        '"disk_emergency_paused":true,"wal_cap_exceeded":false,'
+                        '"pause_reason":"disk usage above emergency watermark"}\n__HTTP_STATUS__:503\n'
+                    ), ""
+                if port == "18080" and path == "/health":
+                    return 0, '{"status":"ok","ready":true,"parsers_loaded":69}\n__HTTP_STATUS__:200\n', ""
+                if port == "18080" and path == "/stats":
+                    return 0, '{"wal_bytes":1024,"vrl_error_events":0}\n__HTTP_STATUS__:200\n', ""
+                if port == "18080" and path == "/metrics":
+                    return 0, "nanostore_wal_bytes 1024\n__HTTP_STATUS__:200\n", ""
+                if port == "3002":
+                    return 0, '{"status":"ok","ready":true,"nano_ocsf":{"segments":10,"total_rows":500,"generation":2,"pressure":"normal"}}\n__HTTP_STATUS__:200\n', ""
+                if port == "3003":
+                    return 0, '{"status":"ok","ready":true,"reconciled":false,"allowlist_required":true}\n__HTTP_STATUS__:200\n', ""
+            return 0, "", ""
+
+        orig = support.run
+        support.run = fake_run
+        try:
+            kp.discover()
+            kp.nanostore()
+        finally:
+            support.run = orig
+
+        self.assertEqual(kp.engine_info["engine"], "nanostore")
+        probed_containers = {(pod, ctr, port) for pod, ctr, port, _path, _auth in exec_calls}
+        self.assertIn(("nanostore-single-0", "nanostore", "18080"), probed_containers)
+        self.assertIn(("nanostore-single-0", "search", "3002"), probed_containers)
+        self.assertIn(("nanostore-single-0", "agentlane", "3003"), probed_containers)
+        # api container must never be probed as ingest/search/agentlane
+        self.assertFalse(any(ctr == "api" for _p, ctr, _port, _path, _a in exec_calls))
+        # HTTP 503 degraded /readyz JSON fields are preserved
+        ready_row = kp.out["nanostore-readyz"]["rows"][0]
+        self.assertTrue(ready_row["disk_emergency_paused"])
+        self.assertEqual(ready_row["pause_reason"], "disk usage above emergency watermark")
+        self.assertEqual(ready_row["http_status"], 503)
+        # Both search and agentlane sidecars appear in nanostore-search-health
+        search_containers = {r["container"] for r in kp.out["nanostore-search-health"]["rows"]}
+        self.assertIn("nanostore-single-0/search", search_containers)
+        self.assertIn("nanostore-single-0/agentlane", search_containers)
+
+
+class AuditRegressionTests(unittest.TestCase):
+    """Regression coverage for HTTP 503 JSON preservation, PG segment schema, and wire contracts."""
+
+    def test_nanostore_curl_sh_preserves_503_json_and_passes_token_via_stdin(self):
+        """P0-B1: NANOSTORE_CURL_SH omits -f, preserves 503 JSON, and sends tokens via -K - stdin."""
+        self.assertNotIn("-fsS", support.NANOSTORE_CURL_SH)
+        self.assertNotIn(" -f ", support.NANOSTORE_CURL_SH)
+        self.assertNotIn("-H ", support.NANOSTORE_CURL_SH)
+        self.assertIn("-K -", support.NANOSTORE_CURL_SH)
+        self.assertIn("curl -sS -m 10 -k", support.NANOSTORE_CURL_SH)
+
+        received_headers = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                received_headers[self.path] = dict(self.headers)
+                if self.path == "/readyz":
+                    payload = json.dumps({
+                        "status": "degraded", "ready": False,
+                        "disk_backpressured": True, "disk_emergency_paused": True,
+                        "wal_cap_exceeded": True, "pause_reason": "emergency disk 95%",
+                        "tier0_breaker": {"active_throttled_rules": 2, "signals_suppressed_total": 40,
+                                          "max_signals_per_rule_per_min": 600},
+                    }).encode()
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/metrics":
+                    payload = b"nanostore_wal_bytes 42\n"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path == "/stats":
+                    payload = b'{"wal_bytes":42,"vrl_error_events":3}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                return
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env = {**os.environ, "NANO_INTERNAL_CONTROL_TOKEN": "ctrlTestTokenValue99"}
+            p503 = subprocess.run(
+                ["sh", "-c", support.NANOSTORE_CURL_SH, "sh", str(port), "/readyz", "none"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p503.returncode, 0, p503.stderr)
+            body, code = support._strip_http_status(p503.stdout)
+            self.assertEqual(code, 503)
+            obj = support._parse_json_obj(p503.stdout)
+            self.assertIsNotNone(obj)
+            self.assertTrue(obj["disk_emergency_paused"])
+            self.assertTrue(obj["disk_backpressured"])
+            self.assertTrue(obj["wal_cap_exceeded"])
+            self.assertEqual(obj["pause_reason"], "emergency disk 95%")
+            self.assertEqual(obj["tier0_breaker"]["active_throttled_rules"], 2)
+
+            pbearer = subprocess.run(
+                ["sh", "-c", support.NANOSTORE_CURL_SH, "sh", str(port), "/metrics", "bearer"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(pbearer.returncode, 0, pbearer.stderr)
+            self.assertEqual(received_headers["/metrics"].get("Authorization"), "Bearer ctrlTestTokenValue99")
+
+            pinternal = subprocess.run(
+                ["sh", "-c", support.NANOSTORE_CURL_SH, "sh", str(port), "/stats", "internal"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(pinternal.returncode, 0, pinternal.stderr)
+            self.assertEqual(received_headers["/stats"].get("X-Nano-Internal-Token"), "ctrlTestTokenValue99")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_ingest_json_section_strips_http_status_prefix_and_trailer(self):
+        """P0-B1: _ingest_json_section parses HTTP 503 prefixed and __HTTP_STATUS__ suffixed JSON."""
+        degraded = json.dumps({
+            "status": "degraded", "ready": False,
+            "disk_backpressured": True, "disk_emergency_paused": True,
+            "wal_cap_exceeded": True, "pause_reason": "disk usage 95%",
+            "tier0_breaker": {"active_throttled_rules": 1, "signals_suppressed_total": 12,
+                              "max_signals_per_rule_per_min": 600},
+        })
+        b_pref = _bundle_from_files({
+            "hosts/h1/nanostore.txt": f"## ingest-readyz (nano-ocsf-poc)\nHTTP 503: {degraded}\n",
+        })
+        rep_pref = support.analyze_bundle(b_pref)
+        ids_pref = {f["id"] for f in rep_pref["findings"]}
+        for expected in (
+            "nanostore.disk_backpressured", "nanostore.disk_emergency_paused",
+            "nanostore.wal_cap_exceeded", "nanostore.tier0_breaker_active",
+            "nanostore.ingest_not_ready",
+        ):
+            self.assertIn(expected, ids_pref, ids_pref)
+        em_finding = next(f for f in rep_pref["findings"] if f["id"] == "nanostore.disk_emergency_paused")
+        self.assertIn("disk usage 95%", em_finding["detail"])
+
+        b_trail = _bundle_from_files({
+            "hosts/h1/nanostore.txt": f"## ingest-health (nano-ocsf-poc)\n{degraded}\n__HTTP_STATUS__:503\n",
+        })
+        rep_trail = support.analyze_bundle(b_trail)
+        ids_trail = {f["id"] for f in rep_trail["findings"]}
+        self.assertIn("nanostore.disk_emergency_paused", ids_trail)
+        self.assertIn("nanostore.ingest_not_ready", ids_trail)
+        probe_row = next(p for p in b_trail.probes if p["name"] == "nanostore:ingest-health (nano-ocsf-poc)")
+        self.assertEqual(probe_row["ok"], 0)
+        self.assertEqual(probe_row["value"]["http_status"], 503)
+
+    def test_pg_segments_query_and_analyzer_both_column_schemas(self):
+        """P0-B2: NANOSTORE_PG_PROBE_QUERIES uses compaction_level and bytes; analyzer accepts both."""
+        sql = dict(support.NANOSTORE_PG_PROBE_QUERIES)["nanostore-pg-segments"]
+        self.assertIn("compaction_level", sql)
+        self.assertIn("sum(bytes)", sql)
+        self.assertNotIn("size_bytes", sql)
+        self.assertNotIn("GROUP BY level", sql)
+
+        # New schema: compaction_level + bytes
+        b_new = _bundle_from_files({
+            "hosts/h1/nanostore.txt": '## health\n{"status":"ok","ready":true,"parsers_loaded":69}\n',
+            "probes/probes.json": json.dumps({
+                "host": "h1", "storage_engine": "nanostore", "probes": {
+                    "nanostore-pg-segments": {"ok": True, "rows": [
+                        {"compaction_level": 0, "segment_count": 650, "total_rows": 3000000, "bytes": 2147483648},
+                    ]},
+                },
+            }),
+        })
+        rep_new = support.analyze_bundle(b_new)
+        f_new = next((f for f in rep_new["findings"] if f["id"] == "nanostore.l0_segment_backlog"), None)
+        self.assertIsNotNone(f_new, rep_new["findings"])
+        self.assertIn("bytes=2147483648", f_new["detail"])
+
+        # Legacy schema: level + size_bytes
+        b_old = _bundle_from_files({
+            "hosts/h1/nanostore.txt": '## health\n{"status":"ok","ready":true,"parsers_loaded":69}\n',
+            "probes/probes.json": json.dumps({
+                "host": "h1", "storage_engine": "nanostore", "probes": {
+                    "nanostore-pg-segments": {"ok": True, "rows": [
+                        {"level": 0, "segment_count": 700, "total_rows": 3100000, "size_bytes": 1073741824},
+                    ]},
+                },
+            }),
+        })
+        rep_old = support.analyze_bundle(b_old)
+        f_old = next((f for f in rep_old["findings"] if f["id"] == "nanostore.l0_segment_backlog"), None)
+        self.assertIsNotNone(f_old, rep_old["findings"])
+        self.assertIn("bytes=1073741824", f_old["detail"])
+
+    def test_multiline_compactor_and_agentlane_embedded_json_and_subsections(self):
+        """P1-B1(1): parse embedded health={...}, ready=ok({...}) and pure-JSON compactor/agentlane subsections."""
+        b_multi = _bundle_from_files({
+            "hosts/h1/nanostore.txt": (
+                "## compactor\n"
+                "container=nano-ocsf-compactor\n"
+                'health=ok({"manifest_ok":false,"compaction_errors":5,"object_store_ok":false})\n'
+                'ready=HTTP 503: {"ready":false}\n\n'
+                "## agent-lane\n"
+                "container=nanosiem-agentlane\n"
+                'health={"status":"ok","reconciled":false,"allowlist_required":true,"internal_cidrs_error":"bad cidr"}\n'
+                'ready=ok({"ready":true})\n'
+            ),
+        })
+        rep_multi = support.analyze_bundle(b_multi)
+        ids_multi = {f["id"] for f in rep_multi["findings"]}
+        for expected in (
+            "nanostore.manifest_unhealthy", "nanostore.compactor_unhealthy",
+            "agentlane.internal_cidrs_error", "agentlane.allowlist_required",
+            "agentlane.not_reconciled",
+        ):
+            self.assertIn(expected, ids_multi, ids_multi)
+        self.assertNotIn("nanostore.ingest_not_ready", ids_multi)
+
+        b_sub = _bundle_from_files({
+            "hosts/h1/nanostore.txt": (
+                '## compactor-health (nano-ocsf-compactor)\n'
+                '{"manifest_ok":false,"compaction_errors":2,"object_store_ok":false}\n\n'
+                '## agentlane-health (nanosiem-agentlane)\n'
+                '{"status":"ok","reconciled":false,"allowlist_required":true,"internal_cidrs_error":"invalid range"}\n\n'
+                '## agentlane-ready (nanosiem-agentlane)\n'
+                'HTTP 503: {"ready":false,"reconciled":false,"allowlist_required":true}\n'
+            ),
+        })
+        rep_sub = support.analyze_bundle(b_sub)
+        ids_sub = {f["id"] for f in rep_sub["findings"]}
+        for expected in (
+            "nanostore.manifest_unhealthy", "nanostore.compactor_unhealthy",
+            "agentlane.internal_cidrs_error", "agentlane.allowlist_required",
+            "agentlane.not_reconciled", "nanostore.search_not_ready",
+        ):
+            self.assertIn(expected, ids_sub, ids_sub)
+        self.assertNotIn("nanostore.ingest_not_ready", ids_sub)
+
+    def test_stub_clickhouse_vector_and_annotated_storage_engine_without_manifest(self):
+        """P1-B1(2): stub clickhouse.txt/vector.txt and 'nanostore (nano/spool)' without MANIFEST.json."""
+        b = _bundle_from_files({
+            "hosts/h1/host.txt": "## host\nhostname: h1\nstorage_engine: nanostore (nano/spool)\n",
+            "hosts/h1/clickhouse.txt": "skipped (nano/spool engine)\n",
+            "hosts/h1/vector.txt": "## vector\nskipped (nano/spool engine)\n",
+            "hosts/h1/nanostore.txt": '## ingest-health (nano-ocsf-poc)\n{"status":"ok","ready":true,"parsers_loaded":69}\n',
+        })
+        self.assertEqual(b.engine_info["engine"], "nanostore")
+        self.assertEqual(b.engine_info["label"], "nano/spool")
+        self.assertFalse(any("clickhouse" in e or "vector" in e for e in b.engine_info["evidence"]),
+                         b.engine_info["evidence"])
+        rep = support.analyze_bundle(b)
+        self.assertEqual(rep["engine"], "nanostore")
+        self.assertEqual(rep["status"], "healthy")
+        self.assertEqual(rep["findings"], [])
+
+        # Also works with ONLY host.txt + stub clickhouse/vector (no nanostore.txt or MANIFEST.json)
+        b_only_host = _bundle_from_files({
+            "hosts/h1/host.txt": "## host\nhostname: h1\nstorage_engine: nanostore (nano/spool)\n",
+            "hosts/h1/clickhouse.txt": "skipped (nano/spool engine)\n",
+            "hosts/h1/vector.txt": "skipped (nano/spool engine)\n",
+        })
+        self.assertEqual(b_only_host.engine_info["engine"], "nanostore")
+
+    def test_not_reachable_and_unavailable_section_suffixes_emit_not_ready(self):
+        """P1-B1(3): (FAILED), (not reachable), and (unavailable) mark ok=0 and emit ingest/search not_ready."""
+        b = _bundle_from_files({
+            "hosts/h1/nanostore.txt": (
+                "## ingest-readyz (nano-ocsf-poc) (not reachable)\nconnection refused\n\n"
+                "## search-ready (nanosiem-search) (unavailable)\ncontainer not running\n"
+            ),
+        })
+        by_name = {p["name"]: p for p in b.probes}
+        self.assertEqual(by_name["nanostore:ingest-readyz (nano-ocsf-poc)"]["ok"], 0)
+        self.assertEqual(by_name["nanostore:search-ready (nanosiem-search)"]["ok"], 0)
+        rep = support.analyze_bundle(b)
+        ids = {f["id"] for f in rep["findings"]}
+        self.assertIn("nanostore.ingest_not_ready", ids)
+        self.assertIn("nanostore.search_not_ready", ids)
+
+    def test_api_jobs_and_compactor_health_never_trigger_ingest_not_ready(self):
+        """P1-B1(4): api-health, jobs-health, and compactor must NOT emit nanostore.ingest_not_ready."""
+        b = _bundle_from_files({
+            "hosts/h1/nanostore.txt": (
+                '## ingest-health (nano-ocsf-poc)\n{"status":"ok","ready":true,"parsers_loaded":69}\n\n'
+                '## api-health (nanosiem-api)\n{"status":"degraded","ready":false}\n\n'
+                '## jobs-health (nanosiem-jobs) (not reachable)\nconnection refused\n\n'
+                '## compactor-health (nano-ocsf-compactor)\n{"status":"degraded","ready":false,"healthy":false}\n'
+            ),
+        })
+        rep = support.analyze_bundle(b)
+        ids = {f["id"] for f in rep["findings"]}
+        self.assertNotIn("nanostore.ingest_not_ready", ids, ids)
+        self.assertIn("nanostore.compactor_unhealthy", ids, ids)
+
+    def test_real_stats_counters_trigger_diagnostics_and_zeros_do_not(self):
+        """P1-B1(6): real nano-ocsf-poc /stats counters emit findings when > 0 and stay silent at 0."""
+        b_bad = _bundle_from_files({
+            "hosts/h1/nanostore.txt": (
+                "## ingest-stats (nano-ocsf-poc)\n"
+                + json.dumps({
+                    "vrl_error_events": 14,
+                    "vrl_breaker_trips": 2,
+                    "unknown_quarantined_events": 99,
+                    "oversize_rejected_events": 7,
+                    "pipeline_dropped_events": 31,
+                    "parsers_loaded": 0,
+                })
+                + "\n"
+            ),
+        })
+        rep_bad = support.analyze_bundle(b_bad)
+        ids_bad = {f["id"] for f in rep_bad["findings"]}
+        for expected in (
+            "nanostore.vrl_errors",
+            "nanostore.vrl_breaker_trips",
+            "nanostore.unknown_quarantined",
+            "nanostore.oversize_rejected",
+            "nanostore.pipeline_dropped",
+            "nanostore.no_parsers_loaded",
+        ):
+            self.assertIn(expected, ids_bad, ids_bad)
+
+        b_ok = _bundle_from_files({
+            "hosts/h1/nanostore.txt": (
+                "## ingest-stats (nano-ocsf-poc)\n"
+                + json.dumps({
+                    "vrl_error_events": 0,
+                    "vrl_breaker_trips": 0,
+                    "unknown_quarantined_events": 0,
+                    "oversize_rejected_events": 0,
+                    "pipeline_dropped_events": 0,
+                    "parsers_loaded": 69,
+                })
+                + "\n"
+            ),
+        })
+        rep_ok = support.analyze_bundle(b_ok)
+        self.assertEqual(rep_ok["status"], "healthy")
+        self.assertEqual(rep_ok["findings"], [])
+
+    def test_nanostore_health_recipe_includes_ingest_readyz_and_search_ready(self):
+        """P1-B1(5): queries.sql nanostore-health matches ingest-readyz (...) and search-ready (...)."""
+        qpath = os.path.join(ROOT, "skills", "nano-support-investigate", "references", "queries.sql")
+        with open(qpath, encoding="utf-8") as fh:
+            recipes = support.parse_recipes(fh.read())
+        sql = recipes["nanostore-health"]["sql"]
+        self.assertIn("nanostore:ingest%readyz%", sql)
+        self.assertIn("nanostore:search%ready%", sql)
 
 
 if __name__ == "__main__":

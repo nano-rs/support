@@ -316,7 +316,8 @@ FROM probes
 WHERE name IN ('nanostore:health', 'nanostore:readyz', 'nanostore:search-health', 'nanostore:search-ready',
                'nanostore-health', 'nanostore-readyz', 'nanostore-search-health')
    OR name LIKE 'nanostore/%:health' OR name LIKE 'nanostore/%:readyz'
-   OR name LIKE 'nanostore:ingest%health%' OR name LIKE 'nanostore:search%health%'
+   OR name LIKE 'nanostore:ingest%health%' OR name LIKE 'nanostore:ingest%readyz%'
+   OR name LIKE 'nanostore:search%health%' OR name LIKE 'nanostore:search%ready%'
 ORDER BY bundle, host, name, container;
 
 -- name: nanostore-backpressure

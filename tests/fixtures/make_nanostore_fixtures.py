@@ -179,6 +179,8 @@ def make_healthy() -> None:
         "wal_bytes": 4194304, "wal_max_bytes": 2147483648, "disk_used_pct": 42.1,
         "segments": 108, "total_rows": 684485, "manifest_ok": True,
         "compaction_errors": 0, "gc_errors": 0, "flush_errors": 0, "parser_reload_errors": 0,
+        "parsers_loaded": 69, "vrl_error_events": 0, "vrl_breaker_trips": 0,
+        "unknown_quarantined_events": 0, "oversize_rejected_events": 0, "pipeline_dropped_events": 0,
     }
     search_health = {"status": "ok", "nano_ocsf": {"segments": 108, "total_rows": 684485, "generation": 411028, "pressure": "normal"}}
     search_ready = {"ready": True, "nano_ocsf": {"segments": 108, "total_rows": 684485, "generation": 411028, "pressure": "normal"}}
@@ -504,9 +506,9 @@ def make_multivm_compactor() -> None:
         "probes": {
             "storage-engine": {"ok": True, "rows": [{"engine": "nanostore", "label": "nano/spool", "evidence": "container:nano-ocsf-compactor"}]},
             "nanostore-pg-segments": {"ok": True, "rows": [
-                {"level": 0, "segment_count": 820, "total_rows": 4100000, "total_bytes": 4294967296},
-                {"level": 1, "segment_count": 140, "total_rows": 1100000, "total_bytes": 1073741824},
-                {"level": 2, "segment_count": 20, "total_rows": 200000, "total_bytes": 268435456},
+                {"compaction_level": 0, "segment_count": 820, "total_rows": 4100000, "bytes": 4294967296},
+                {"compaction_level": 1, "segment_count": 140, "total_rows": 1100000, "bytes": 1073741824},
+                {"compaction_level": 2, "segment_count": 20, "total_rows": 200000, "bytes": 268435456},
             ]},
             "disk-free": {"ok": True, "rows": [{"filesystem": "/dev/nvme1n1p1", "size": 1073741824000,
                                                 "used": 579820584960, "available": 493921239040,

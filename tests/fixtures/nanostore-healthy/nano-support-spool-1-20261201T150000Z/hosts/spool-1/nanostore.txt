@@ -5,7 +5,7 @@
 {"status": "ready", "ready": true, "ingestion_paused": false, "disk_backpressured": false, "disk_emergency_paused": false, "wal_cap_exceeded": false, "parsers_loaded": 69}
 
 ## stats
-{"wal_bytes": 4194304, "wal_max_bytes": 2147483648, "disk_used_pct": 42.1, "segments": 108, "total_rows": 684485, "manifest_ok": true, "compaction_errors": 0, "gc_errors": 0, "flush_errors": 0, "parser_reload_errors": 0}
+{"wal_bytes": 4194304, "wal_max_bytes": 2147483648, "disk_used_pct": 42.1, "segments": 108, "total_rows": 684485, "manifest_ok": true, "compaction_errors": 0, "gc_errors": 0, "flush_errors": 0, "parser_reload_errors": 0, "parsers_loaded": 69, "vrl_error_events": 0, "vrl_breaker_trips": 0, "unknown_quarantined_events": 0, "oversize_rejected_events": 0, "pipeline_dropped_events": 0}
 
 ## metrics
 # TYPE nanostore_wal_bytes gauge

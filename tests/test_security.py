@@ -398,7 +398,10 @@ class KubeSecretSeedTests(unittest.TestCase):
                     "disk_emergency_paused", "wal_cap_exceeded", "parsers_loaded", "hot_reload_gen",
                     "tier0_active_throttled_rules", "tier0_signals_suppressed_total", "pressure",
                     "segments", "total_rows", "generation", "allowlist_required", "internal_cidrs_error",
-                    "reconciled", "manifest_ok", "compaction_errors", "segment_count"):
+                    "reconciled", "manifest_ok", "compaction_errors", "segment_count",
+                    "compaction_level", "bytes", "http_status", "pause_reason",
+                    "vrl_error_events", "vrl_breaker_trips", "unknown_quarantined_events",
+                    "oversize_rejected_events", "pipeline_dropped_events"):
             line = f'     "{key}": 1,'
             self.assertEqual(red(line), line, key)
 

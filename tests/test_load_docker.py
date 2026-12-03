@@ -120,6 +120,31 @@ class LoadTests(unittest.TestCase):
         metrics = self.q("--recipe", "nanostore-metrics")
         self.assertIn("nanostore_wal_bytes", metrics)
 
+    def test_nanostore_health_recipe_matches_ingest_readyz_and_search_ready_sections(self):
+        d = tempfile.mkdtemp(prefix="support-wire-")
+        try:
+            bundle_dir = os.path.join(d, "wire-contract-bundle")
+            host_dir = os.path.join(bundle_dir, "nano-support-wire-1-20261201T150000Z", "hosts", "wire-1")
+            os.makedirs(host_dir)
+            with open(os.path.join(host_dir, "host.txt"), "w", encoding="utf-8") as fh:
+                fh.write("## host\nhostname: wire-1\nstorage_engine: nanostore (nano/spool)\n")
+            with open(os.path.join(host_dir, "clickhouse.txt"), "w", encoding="utf-8") as fh:
+                fh.write("skipped (nano/spool engine)\n")
+            with open(os.path.join(host_dir, "nanostore.txt"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    '## ingest-readyz (nano-ocsf-poc)\n'
+                    'HTTP 503: {"status":"not_ready","ready":false,"disk_emergency_paused":true,"parsers_loaded":69}\n\n'
+                    '## search-ready (nanosiem-search)\n'
+                    '{"status":"degraded","ready":false,"nano_ocsf":{"segments":12,"total_rows":100,"generation":5,"pressure":"high"}}\n'
+                )
+            p = self.run_cli("load", bundle_dir)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = self.q("--recipe", "nanostore-health")
+            self.assertIn("nanostore:ingest-readyz (nano-ocsf-poc)", out)
+            self.assertIn("nanostore:search-ready (nanosiem-search)", out)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def test_reload_with_quote_and_backslash_in_name_replaces_rows(self):
         d = tempfile.mkdtemp()
         try:
