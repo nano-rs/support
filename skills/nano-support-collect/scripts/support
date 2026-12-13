@@ -3112,7 +3112,9 @@ def _is_nanostore_ingest_probe(src: str) -> bool:
         return True
     if low.startswith("nanostore/") and low.endswith((":health", ":readyz", ":ready")):
         return True
-    if ("health" in low or "ready" in low) and ("ingest" in low or ":18080" in low or "nano-ocsf-poc" in low):
+    if ("health" in low or "ready" in low) and (
+        "ingest" in low or ":18080" in low or "nano-spool" in low or "nano-ocsf-poc" in low
+    ):
         return True
     return False
 
