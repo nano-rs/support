@@ -2998,11 +2998,19 @@ def analyze_bundle(bundle: Bundle) -> dict:
         msg = rec.get("message") or ""
         host = rec.get("host") or ""
         low = msg.lower()
+        level = (rec.get("level") or "").lower()
         if "refusing to start" in low and "schema is behind" in low:
             add("migrations.schema_behind", "critical", "migrations",
                 f"{rec.get('service')} refused to start because schema is behind",
                 msg[:240], runbook="runbook-migrations-stuck.md", host=host)
-        if "license clock or state moved backwards" in low or "license_witness" in low or "license witness" in low:
+        _witness_err_terms = (
+            "error", "fail", "backwards", "rollback", "corrupt", "tamper",
+            "mismatch", "missing", "unavailable", "denied", "refus", "invalid",
+        )
+        if "license clock or state moved backwards" in low or (
+            ("license_witness" in low or "license witness" in low or "monotonic clock witness" in low)
+            and (level in ("error", "fatal", "warn", "warning") or any(t in low for t in _witness_err_terms))
+        ):
             add("license.clock_or_witness", "critical", "license",
                 "License witness or clock-rollback error detected",
                 msg[:240], runbook="runbook-license-locked.md", host=host)

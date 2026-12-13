@@ -786,6 +786,32 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("nanostore:ingest%readyz%", sql)
         self.assertIn("nanostore:search%ready%", sql)
 
+    def test_healthy_nanostore_witness_startup_info_is_not_critical(self):
+        """Startup INFO mentioning NANO_LICENSE_WITNESS_DIR must not fire license.clock_or_witness."""
+        b_ok = _bundle_from_files({
+            "hosts/h1/nanostore.txt": "## ingest-stats\n{}\n",
+            "hosts/h1/logs/nanosiem-api.log": (
+                "2026-12-13T15:14:20Z INFO nanosiem_enterprise::license: "
+                'StatefulLicenseAuthority using nanostore dual-anchor monotonic clock witness '
+                '(zero ClickHouse) witness_dir=/var/lib/nanosiem-license-witness '
+                'witness_dir_source="NANO_LICENSE_WITNESS_DIR" clickhouse_handoff_configured=false\n'
+            ),
+        })
+        rep_ok = support.analyze_bundle(b_ok)
+        self.assertEqual(rep_ok["status"], "healthy", rep_ok["findings"])
+        self.assertEqual(rep_ok["findings"], [])
+
+        b_err = _bundle_from_files({
+            "hosts/h1/nanostore.txt": "## ingest-stats\n{}\n",
+            "hosts/h1/logs/nanosiem-api.log": (
+                "2026-12-13T15:14:20Z ERROR nanosiem_enterprise::license: "
+                "The nano license clock or state moved backwards (license_witness mismatch)\n"
+            ),
+        })
+        rep_err = support.analyze_bundle(b_err)
+        self.assertEqual(rep_err["status"], "critical")
+        self.assertIn("license.clock_or_witness", {f["id"] for f in rep_err["findings"]})
+
 
 if __name__ == "__main__":
     unittest.main()
