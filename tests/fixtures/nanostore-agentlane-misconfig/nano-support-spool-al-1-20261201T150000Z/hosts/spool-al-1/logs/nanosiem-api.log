@@ -1,0 +1,2 @@
+2026-12-01T14:05:01.123456789Z 2026-12-01T14:05:01.123456Z ERROR service{service.name="nanosiem-api" deployment_id= version="2.5.0-rc.1"}: nanosiem_api::agentlane: Agent Lane reconciliation failed: reconciled=false allowlist_required=true internal_cidrs_error=invalid CIDR entry 'not-a-cidr' in NANO_AGENTLANE_INTERNAL_CIDRS
+2026-12-01T14:06:04.123456789Z 2026-12-01T14:06:04.123456Z  WARN service{service.name="nanosiem-api" deployment_id= version="2.5.0-rc.1"}: nanosiem_api::agentlane: Rejected Agent Lane request from 203.0.113.44: allowlist_required and policy not reconciled

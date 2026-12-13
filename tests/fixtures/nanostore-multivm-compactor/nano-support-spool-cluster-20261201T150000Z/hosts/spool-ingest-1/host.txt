@@ -1,0 +1,4 @@
+## host
+hostname: spool-ingest-1
+mode: role-split
+compose_file: deploy/compose/docker-compose.nanostore-multivm.yml

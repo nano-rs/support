@@ -30,9 +30,12 @@ Collected (see `README.md` inside the bundle for the release's own list):
 - service state, health, restarts and out-of-memory kills;
 - cluster health and HA roles (Patroni, etcd, Sentinel, Valkey, HAProxy) on a
   role split;
-- ClickHouse diagnostics: recent `system.errors`, replication, read-only
-  replicas, parts, disks, mutations, dictionaries;
-- Vector component errors and buffer metrics;
+- `nano/spool` diagnostics (`nanostore.txt`): ingest `/health`, `/readyz`,
+  `/stats` and filtered `/metrics`, search `/health` and `/ready`, compactor
+  and manifest state, Agent Lane status, and `nano/etch` parser counts;
+- ClickHouse diagnostics (ClickHouse installs): recent `system.errors`,
+  replication, read-only replicas, parts, disks, mutations, dictionaries;
+- Vector component errors and buffer metrics (ClickHouse installs);
 - the nano services' own logs for the window, size-capped. Logs of the ingest
   data plane (Vector, ClickHouse, Tenzir, connector runner) keep warning and
   error lines only, with event fragments removed. In nano's own service logs,
@@ -53,13 +56,15 @@ failed, and the rest still run.
 
 | Probe | What it reads | Never |
 |---|---|---|
+| `storage-engine` | detected storage engine (`nanostore` / `nano/spool`, `clickhouse`, or `dual`) and matching markers | secrets |
 | `containers` | `docker inspect` (or `kubectl get pods`): state, restarts, OOM kill, exit code, health, memory limit, restart policy | environment variables, mounts' contents |
-| `health` | nano-api `/health` and `/ready`, nano-search `/health` and `/ready`, nano-jobs `/health`, Vector API `/health` (from inside the containers) | authenticated endpoints |
-| `vector-topology` | Vector's local GraphQL API: component IDs and types | events, `vector tap` output |
-| `vector-metrics` | Vector's Prometheus metrics, filtered by nano's own filter (errors, discards, buffers, throughput) | event samples |
-| `ch-parts-by-partition`, `ch-merges`, `ch-mutations`, `ch-errors`, `ch-disks`, `ch-memory`, `ch-settings`, `ch-merge-tree-settings` | ClickHouse `system` tables | table data |
-| `ch-query-log-by-hour`, `ch-query-log-slowest-shapes`, `ch-query-log-exceptions` | `system.query_log` totals by hour, user, query kind, error code and `normalized_query_hash` | **query text** (no `query` or `formatted_query` column is read) |
-| `ch-migrations-recent` | the last 15 rows of nano's ClickHouse `_migrations` ledger | |
+| `health` | `api` `/health` and `/ready`, `search` `/health` and `/ready`, `jobs` `/health`, plus `nano/spool` ingest `/health` and `/readyz` and `agentlane` `/health` on `nano/spool` installs (or Vector `/health` on ClickHouse installs) | authenticated endpoints |
+| `nanostore-health`, `nanostore-readyz`, `nanostore-stats`, `nanostore-metrics`, `nanostore-search-health`, `nanostore-pg-segments` | (`nano/spool` installs) ingest `/health`, `/readyz`, `/stats`, filtered operational `/metrics`, search `nano_ocsf` status, and aggregate segment counts by level from `nanostore_segments` | event data, raw logs, search results, tokens |
+| `vector-topology` | (ClickHouse installs) Vector's local GraphQL API: component IDs and types | events, `vector tap` output |
+| `vector-metrics` | (ClickHouse installs) Vector's Prometheus metrics, filtered by nano's own filter (errors, discards, buffers, throughput) | event samples |
+| `ch-parts-by-partition`, `ch-merges`, `ch-mutations`, `ch-errors`, `ch-disks`, `ch-memory`, `ch-settings`, `ch-merge-tree-settings` | (ClickHouse installs) ClickHouse `system` tables | table data |
+| `ch-query-log-by-hour`, `ch-query-log-slowest-shapes`, `ch-query-log-exceptions` | (ClickHouse installs) `system.query_log` totals by hour, user, query kind, error code and `normalized_query_hash` | **query text** (no `query` or `formatted_query` column is read) |
+| `ch-migrations-recent` | (ClickHouse installs) the last 15 rows of nano's ClickHouse `_migrations` ledger | |
 | `pg-migrations-recent`, `pg-migrations-failed` | `_sqlx_migrations` version, description, success, time | |
 | `pg-stat-database`, `pg-connections`, `pg-locks-waiting`, `pg-tables-dead-tuples`, `pg-database-size`, `pg-max-connections` | `pg_stat_*` summaries | **query text** (`pg_stat_activity.query` is never read) |
 | `pg-licensing-state` | the cached license state row: state, valid, tier, locked reason, grace end, expiry, last check | the license token, the raw license response |

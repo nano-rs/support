@@ -19,7 +19,8 @@ no AI budget. The public guide is
 ```bash
 support query --recipe hunts-held
 support query --recipe ingest-drops      # is the data arriving at all?
-support query --recipe ch-errors         # could the readiness probe query ClickHouse?
+support query --recipe nanostore-health  # nano/spool installs: ingest and search health
+support query --recipe ch-errors         # ClickHouse installs: could the readiness probe query ClickHouse?
 ```
 
 | Message | Meaning | What to do |

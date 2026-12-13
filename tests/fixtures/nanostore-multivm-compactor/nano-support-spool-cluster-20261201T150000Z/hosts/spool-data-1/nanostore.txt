@@ -1,0 +1,2 @@
+## compactor
+{"role": "compactor", "node_id": "compactor-1", "healthy": false, "manifest_ok": false, "manifest_error": "manifest checksum mismatch on generation 510201", "compaction_errors": 4, "gc_errors": 2, "missing_segments": 1, "object_store_ok": false, "leader_lock_error": "advisory lock timeout"}

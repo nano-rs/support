@@ -1,0 +1,2 @@
+2026-12-01T14:01:00.123456789Z 2026-12-01T14:01:00.123456Z  INFO service{service.name="nanosiem-migrator" deployment_id= version="2.5.0-rc.1"}: clickhouse_migrator: NANO_OCSF_DATA_DIR is set: applying PostgreSQL migrations only (skipping ClickHouse DDL)
+2026-12-01T14:01:05.123456789Z 2026-12-01T14:01:05.123456Z  INFO service{service.name="nanosiem-migrator" deployment_id= version="2.5.0-rc.1"}: clickhouse_migrator: PostgreSQL migrations up to date (420 applied)

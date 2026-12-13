@@ -24,6 +24,7 @@ Codex and Cursor.
 
 ```text
 support collect      collect a redacted bundle (shows a preview, asks before writing)
+support diagnose F   detect storage engine (nano/spool or ClickHouse) and diagnose offline (no Docker)
 support load FILE    start a throwaway local ClickHouse and load the bundle into it
 support recipes      list the named playbook queries
 support query ...    run a read-only query (SQL, @file.sql, or --recipe NAME)
@@ -113,7 +114,12 @@ signs, the exact queries to run, the likely causes, safe fixes (your agent
 asks before changing anything), and what to send nano support if you need to.
 
 - Events are not arriving
-- Vector crash loop
+- `nano/spool` WAL cap and disk backpressure
+- `nano/spool` compactor and manifest health
+- `nano/spool` Tier-0 detection circuit breaker
+- Agent Lane status and CIDR allowlist errors
+- `nano/etch` parser forge and hot-reload issues
+- Vector crash loop (ClickHouse installs)
 - ClickHouse disk full, out of memory, too many parts
 - Migrations stuck or failed
 - License in grace or locked

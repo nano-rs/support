@@ -1,0 +1,2 @@
+2026-12-01T14:20:01.123456789Z 2026-12-01T14:20:01.123456Z ERROR service{service.name="nano-ocsf-compactor" deployment_id= version="2.5.0-rc.1"}: nano_ocsf::compactor: compaction failed: PutObject connection refused to rustfs:9000
+2026-12-01T14:21:05.123456789Z 2026-12-01T14:21:05.123456Z ERROR service{service.name="nano-ocsf-compactor" deployment_id= version="2.5.0-rc.1"}: nano_ocsf::manifest: manifest checksum verification failed for generation 510201

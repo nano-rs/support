@@ -1,10 +1,18 @@
 # Runbook: migrations stuck or failed
 
-nano keeps its schema in two places: PostgreSQL (`_sqlx_migrations`) and
-ClickHouse (`nanosiem._migrations`). On Compose, the one-shot
-`nano-clickhouse-migrate` container applies the PostgreSQL migrations first,
-then ClickHouse's, then exits 0. The api, search and jobs services refuse to
-start while either schema is behind their binary.
+On **ClickHouse** installs, nano keeps its schema in PostgreSQL
+(`_sqlx_migrations`) and ClickHouse (`nanosiem._migrations`). The one-shot
+`nano-clickhouse-migrate` container applies PostgreSQL migrations first, then
+ClickHouse's, then exits 0.
+
+On **`nano/spool`** installs (`storage.engine = nanostore`), the one-shot
+`nanosiem-migrator` container (which invokes `/usr/local/bin/clickhouse_migrator`
+with `NANO_OCSF_DATA_DIR` set) applies PostgreSQL migrations only (including
+the `nanostore_segments` catalog schema), skips ClickHouse DDL, and exits 0.
+Absent ClickHouse migration tables are normal on `nano/spool`.
+
+The api, search and jobs services refuse to start while the required schema is
+behind their binary.
 
 ## Symptoms
 

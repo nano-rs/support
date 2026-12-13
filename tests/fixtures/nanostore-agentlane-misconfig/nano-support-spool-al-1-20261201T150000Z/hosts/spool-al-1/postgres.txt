@@ -1,0 +1,14 @@
+## install-identity
+install_id=inst_01jspoolexample000000000
+created_at=2026-11-01 10:00:00+00
+
+## migrations
+applied	head	failed
+420	420	0
+(1 row)
+
+## activity
+state	wait_event_type	count
+idle	Client	14
+active		2
+(2 rows)

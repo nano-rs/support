@@ -107,11 +107,24 @@ class ProbeScopeTests(unittest.TestCase):
             self.assertTrue(low.lstrip().startswith("select"), name)
 
     def test_postgres_probes_read_no_query_text(self):
-        for name, sql in support.PG_PROBE_QUERIES:
+        for name, sql in support.PG_PROBE_QUERIES + support.NANOSTORE_PG_PROBE_QUERIES:
             low = sql.lower()
             self.assertNotRegex(low, r"\bquery\b", name)
             self.assertNotIn("raw_response", low, name)
             self.assertTrue(low.startswith("select"), name)
+
+    def test_nanostore_probes_redact_secrets(self):
+        sb = nano_tool()
+        red = sb.Redactor()
+        ctrl = "ctrl-S3cret-Internal-Token-8844"
+        red.add_env({"NANO_INTERNAL_CONTROL_TOKEN": ctrl, "NANO_INGEST_TOKEN": "ing-S3cret-Token-9911"})
+        p = FakeProber(red)
+        p.keep("nanostore-stats", True, rows=[{"container": "nano-ocsf-poc", "wal_bytes": 1024,
+                                               "detail": f"Authorization: Bearer {ctrl}"}])
+        dumped = json.dumps(p.out)
+        self.assertNotIn(ctrl, dumped)
+        self.assertIn("[REDACTED", dumped)
+        self.assertEqual(p.out["nanostore-stats"]["rows"][0]["wal_bytes"], 1024)
 
     def test_vector_probes_never_tap(self):
         self.assertNotIn("tap", support.VECTOR_TOPOLOGY_GQL.lower())

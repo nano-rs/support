@@ -23,14 +23,42 @@
   from `support collect`). `probes.ok = 0` marks a section nano marked
   `(FAILED)`, or a probe that failed.
 - Bundle section names are `<file>:<section title>`, for example
-  `clickhouse:errors-recent`, `postgres:migrations`, `compose:compose ps`,
-  `disk:data directories (is each its own mount?)`. On Helm bundles the
-  ClickHouse file is per pod: `clickhouse/<pod>:errors-recent`.
+  `nanostore:health`, `nanostore:readyz`, `nanostore:stats`,
+  `nanostore:metrics`, `nanostore:search-health`, `nanostore:compactor`,
+  `nanostore:agentlane`, `clickhouse:errors-recent`, `postgres:migrations`,
+  `compose:compose ps`, `disk:data directories (is each its own mount?)`. On
+  Helm bundles per-pod files use `nanostore/<pod>:health` or
+  `clickhouse/<pod>:errors-recent`.
+- `facts` always includes `storage.engine` (`nanostore`, `clickhouse`, `dual`,
+  or `unknown`), `storage.engine_label` (`nano/spool` or `ClickHouse`), and
+  `storage.engine_evidence`.
 - List them: `SELECT DISTINCT source, name FROM probes ORDER BY name`.
 
 ## Services and container names
 
-Compose single node (open edition and Self-run), container names:
+`nano/spool` single-VM (`docker-compose.nanostore.yml`, zero ClickHouse and zero Vector):
+
+| Container / Service | `service` in `logs` | What it does |
+|---|---|---|
+| `nano-ocsf-poc` (`--role all`) | `nano-ingest` | `nano/spool` ingest front door (:18080, syslog :514, Vector v2 :6000), NVMe WAL, `.seg` storage, compactor, Tier-0 detections, `nano/etch` (`ocsf-forge`) |
+| `nanosiem-search` (`--role all`) | `search` | Interactive nPL/SQL search (:3002) and Agent Lane |
+| `nanosiem-api` | `api` | Control plane (:3000), rules, alerts, RBAC, settings, `nano/etch` Forge proxy |
+| `nanosiem-jobs` | `jobs` | Background scheduler (:3001): detections, hunts, SOAR, reports, health export |
+| `nanosiem-migrator` | `migrate` | One-shot PostgreSQL-only schema migrator (skips ClickHouse DDL when `NANO_OCSF_DATA_DIR` is set), then exits 0 |
+| `connector-runner` | `connector-runner` | Pull-feed and cloud pull collectors |
+| `postgres`, `redis` | `postgres`, `redis` | Metadata store and cache / rate-limit state |
+| `nanosiem-web`, `lb` | `web`, `lb` | React console (:5173) and hardened Nginx edge proxy (:8080, :18080) |
+
+`nano/spool` multi-VM (`docker-compose.nanostore-multivm.yml`) splits ingest, compaction and Agent Lane:
+
+| Container / Service | `service` in `logs` | What it does |
+|---|---|---|
+| `nano-ocsf-ingest-1`, `nano-ocsf-ingest-2` (`--role ingest`) | `nano-ingest` | Horizontal stateless ingest nodes flushing segments to object storage and PG `nanostore_segments` catalog |
+| `nano-ocsf-compactor` (`--role compactor`) | `nano-compactor` | Leader-elected L1-to-L2 compaction and GC via PostgreSQL advisory lock |
+| `nanosiem-agentlane` (`--role agentlane`) | `agentlane` | Isolated AI Agent Lane query pool (:3003) |
+| `rustfs` | `rustfs` | Self-hosted S3-compatible object store (:9000) when not using S3/GCS/Azure/R2 |
+
+ClickHouse Compose single node (open edition and Self-run), container names:
 
 | Container | Service | What it does |
 |---|---|---|
@@ -148,6 +176,10 @@ These appear on a healthy install and are not a cause by themselves:
   acknowledgements on sources themselves is deprecated`.
 - nano-search: `No admin credentials configured (CLICKHOUSE_ADMIN_USER/PASSWORD),
   using runtime user ...` on start.
+- `nano/spool` installs: absence of `clickhouse`, `keeper`, `vector`,
+  `clickhouse.txt` or `vector.txt` is normal. `nanosiem-migrator` runs the
+  `clickhouse_migrator` binary in PostgreSQL-only mode and exits 0; that is not
+  a ClickHouse deployment.
 
 ## Known gaps in nano's bundle
 

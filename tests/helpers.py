@@ -9,6 +9,10 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURE = os.path.join(ROOT, "tests", "fixtures", "sample-bundle")
+FIXTURE_SPOOL_HEALTHY = os.path.join(ROOT, "tests", "fixtures", "nanostore-healthy")
+FIXTURE_SPOOL_DEGRADED = os.path.join(ROOT, "tests", "fixtures", "nanostore-degraded-backpressure")
+FIXTURE_SPOOL_AGENTLANE = os.path.join(ROOT, "tests", "fixtures", "nanostore-agentlane-misconfig")
+FIXTURE_SPOOL_MULTIVM = os.path.join(ROOT, "tests", "fixtures", "nanostore-multivm-compactor")
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 import fetch_nano_tool  # noqa: E402

@@ -1,0 +1,107 @@
+{
+ "tool": "support",
+ "tool_version": "0.1.0",
+ "kind": "probes",
+ "collected_utc": "2026-12-01T15:00:05Z",
+ "host": "spool-bp-1",
+ "since_seconds": 86400,
+ "redactions": 2,
+ "contains_event_data": false,
+ "storage_engine": "nanostore",
+ "probes": {
+  "storage-engine": {
+   "ok": true,
+   "rows": [
+    {
+     "engine": "nanostore",
+     "label": "nano/spool",
+     "evidence": "container:nano-ocsf-poc"
+    }
+   ]
+  },
+  "containers": {
+   "ok": true,
+   "rows": [
+    {
+     "container": "nano-ocsf-poc",
+     "service": "nano-ocsf-poc",
+     "state": "running",
+     "status": "Up 2 days (unhealthy)",
+     "restarts": 1,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "unhealthy",
+     "failing_streak": 3
+    },
+    {
+     "container": "nanosiem-search",
+     "service": "nanosiem-search",
+     "state": "running",
+     "status": "Up 2 days (healthy)",
+     "restarts": 0,
+     "oom_killed": false,
+     "exit_code": 0,
+     "health": "healthy"
+    }
+   ]
+  },
+  "nanostore-health": {
+   "ok": true,
+   "rows": [
+    {
+     "status": "degraded",
+     "ready": false,
+     "ingestion_paused": true,
+     "disk_backpressured": true,
+     "disk_emergency_paused": true,
+     "wal_cap_exceeded": true,
+     "parsers_loaded": 68,
+     "hot_reload_gen": 27,
+     "tier0_breaker": {
+      "active_throttled_rules": 3,
+      "signals_suppressed_total": 1420,
+      "max_signals_per_rule_per_min": 600
+     },
+     "container": "nano-ocsf-poc",
+     "url": "http://127.0.0.1:18080/health",
+     "tier0_active_throttled_rules": 3,
+     "tier0_signals_suppressed_total": 1420,
+     "tier0_max_signals_per_rule_per_min": 600
+    }
+   ]
+  },
+  "nanostore-search-health": {
+   "ok": true,
+   "rows": [
+    {
+     "status": "degraded",
+     "nano_ocsf": {
+      "segments": 1420,
+      "total_rows": 9120044,
+      "generation": 412990,
+      "pressure": "critical"
+     },
+     "container": "nanosiem-search",
+     "url": "http://127.0.0.1:3002/health",
+     "segments": 1420,
+     "total_rows": 9120044,
+     "generation": 412990,
+     "pressure": "critical"
+    }
+   ]
+  },
+  "disk-free": {
+   "ok": true,
+   "rows": [
+    {
+     "filesystem": "/dev/nvme0n1p1",
+     "size": 536870912000,
+     "used": 504658657280,
+     "available": 32212254720,
+     "use_pct": 94,
+     "mounted_on": "/var/lib/nanostore"
+    }
+   ]
+  }
+ }
+}

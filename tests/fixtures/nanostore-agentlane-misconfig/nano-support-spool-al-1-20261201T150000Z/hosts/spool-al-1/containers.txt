@@ -1,0 +1,29 @@
+## nano-ocsf-poc
+service=nano-ocsf-poc restarts=0 oom=false exit=0 started=2026-11-29T15:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+mem_limit=4294967296 nano_cpus=4000000000
+
+## nanosiem-search
+service=nanosiem-search restarts=0 oom=false exit=0 started=2026-11-29T15:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+mem_limit=8589934592 nano_cpus=4000000000
+
+## nanosiem-api
+service=nanosiem-api restarts=0 oom=false exit=0 started=2026-11-29T15:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+mem_limit=4294967296 nano_cpus=2000000000
+
+## nanosiem-jobs
+service=nanosiem-jobs restarts=0 oom=false exit=0 started=2026-11-29T15:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+mem_limit=4294967296 nano_cpus=2000000000
+
+## nanosiem-migrator
+service=nanosiem-migrator restarts=0 oom=false exit=0 started=2026-11-29T14:59:50Z finished=2026-11-29T14:59:58Z error=
+health=
+mem_limit=536870912 nano_cpus=1000000000
+
+## postgres
+service=postgres restarts=0 oom=false exit=0 started=2026-11-29T14:59:40Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+mem_limit=1073741824 nano_cpus=2000000000

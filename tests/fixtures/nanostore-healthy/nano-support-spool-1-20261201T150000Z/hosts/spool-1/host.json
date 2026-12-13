@@ -1,0 +1,11 @@
+{
+  "host": "spool-1",
+  "hostname": "spool-1",
+  "epoch": 1796137200.0,
+  "mode": "single-node",
+  "roles": "nanostore-all",
+  "install_id": "inst_01jspoolexample000000000",
+  "version": "2.5.0-rc.1",
+  "edition": "enterprise",
+  "notes": []
+}

@@ -1,0 +1,8 @@
+## health
+{"status": "ok", "ready": true, "ingestion_paused": false, "disk_backpressured": false, "disk_emergency_paused": false, "wal_cap_exceeded": false, "parsers_loaded": 69, "hot_reload_gen": 26, "tier0_breaker": {"active_throttled_rules": 0, "signals_suppressed_total": 0, "max_signals_per_rule_per_min": 600}}
+
+## search-health
+{"status": "ok", "nano_ocsf": {"segments": 64, "total_rows": 210000, "generation": 10022, "pressure": "normal"}}
+
+## agentlane
+{"enabled": true, "reconciled": false, "allowlist_required": true, "internal_cidrs_error": "invalid CIDR entry 'not-a-cidr' in NANO_AGENTLANE_INTERNAL_CIDRS"}

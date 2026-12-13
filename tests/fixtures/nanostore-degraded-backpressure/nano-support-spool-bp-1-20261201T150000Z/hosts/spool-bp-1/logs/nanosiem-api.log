@@ -1,0 +1,1 @@
+2026-12-01T14:18:10.123456789Z 2026-12-01T14:18:10.123456Z  WARN service{service.name="nanosiem-api" deployment_id= version="2.5.0-rc.1"}: nanosiem_api::forge: nano/etch parser publish reported quarantined parser custom_firewall_v2

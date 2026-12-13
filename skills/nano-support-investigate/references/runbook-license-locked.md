@@ -33,6 +33,7 @@ support query --recipe overview
 | `Incomplete online license configuration; failing closed` | `LICENSE_URL`, `LICENSE_TOKEN` or `NANO_DEPLOYMENT_ID` is missing |
 | `Failed to load cached license status; failing closed` | the cached state in PostgreSQL can't be read |
 | `Initial online license check failed; using only a previously successful bounded cache` | a start without reaching the service: works from the cache for a bounded time |
+| `The nano license clock or state moved backwards` / missing `.license_witness` | sovereign offline license witness detected clock rollback or a wiped `NANO_LICENSE_WITNESS_DIR` volume |
 | `last_checked_at` hours or days old | check-ins have been failing that long |
 
 Facts to read: `env.NANO_LICENSE_MODE` (online, offline), `env.AIRGAP_MODE`,

@@ -1,0 +1,15 @@
+## nano-ocsf-ingest-1
+service=nano-ocsf-ingest-1 restarts=0 oom=false exit=0 started=2026-11-30T00:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+
+## nano-ocsf-ingest-2
+service=nano-ocsf-ingest-2 restarts=0 oom=false exit=0 started=2026-11-30T00:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+
+## nanosiem-search
+service=nanosiem-search restarts=0 oom=false exit=0 started=2026-11-30T00:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0
+
+## nanosiem-agentlane
+service=nanosiem-agentlane restarts=0 oom=false exit=0 started=2026-11-30T00:00:00Z finished=0001-01-01T00:00:00Z error=
+health=healthy failing_streak=0

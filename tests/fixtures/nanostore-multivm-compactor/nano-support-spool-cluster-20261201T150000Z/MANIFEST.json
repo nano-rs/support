@@ -1,0 +1,30 @@
+{
+  "tool": "nano support-bundle",
+  "tool_version": "1",
+  "created_utc": "2026-12-01T15:00:00Z",
+  "mode": "Compose role split",
+  "since_seconds": 86400,
+  "max_log_mb": 20,
+  "redactions": 22,
+  "contains_event_data": false,
+  "install_id": "inst_01jmultivmexample000000",
+  "version": "2.5.0-rc.1",
+  "edition": "enterprise",
+  "inventory": "/etc/nano/inventory.yaml",
+  "hosts": [
+    {
+      "name": "spool-ingest-1",
+      "local": true,
+      "ok": true,
+      "notes": []
+    },
+    {
+      "name": "spool-data-1",
+      "address": "192.0.2.21",
+      "ok": true,
+      "notes": []
+    }
+  ],
+  "notes": [],
+  "files": []
+}
